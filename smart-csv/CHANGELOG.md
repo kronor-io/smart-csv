@@ -8,7 +8,7 @@ separately; see [docs/releases.md](../docs/releases.md).
 
 ### Breaking changes and how to migrate
 
-- **The CSV functions take a `CsvFormat` first** (#23): `csvify`, `csvRowBytes`,
+- **The CSV functions take a `CsvFormat` first** (#24): `csvify`, `csvRowBytes`,
   `decodeResponsePage`, `decodeResponseChunk`, their `With` variants and
   `decodeResponseRows`. Pass `defaultCsvFormat` for the files they wrote before.
 - **Modules are renamed from `Kronor.SmartCsv.*` to `SmartCsv.*`** (#20), for
@@ -53,7 +53,7 @@ separately; see [docs/releases.md](../docs/releases.md).
   Kronor's (morpheus-graphql-core 0.27 and 0.28, aeson 2.2 and 2.3, containers
   0.6 and 0.7), and CI builds and tests the library with each (#21).
 
-- `SmartCsv.CsvFormat` (#23): `CsvFormat` with `decimalSeparator`
+- `SmartCsv.CsvFormat` (#24): `CsvFormat` with `decimalSeparator`
   (`DecimalComma`, the default, or `DecimalPoint`) and `escapeFormulas` (off by
   default), which writes a text cell starting with `=`, `+`, `-`, `@`, a tab or a
   carriage return with a leading `'` so spreadsheets open it as text. Cells that
