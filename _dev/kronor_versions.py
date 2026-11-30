@@ -103,18 +103,29 @@ def entry_package(entry):
     return entry.split()[0].removeprefix("any.")
 
 
+# Build tools cabal builds from source when the compiler install doesn't provide
+# them: Kronor's dev shell does, so they are missing from a plan made there, but CI
+# may build them.  Their versions are pinned whether the plan uses them or not.
+BUILD_TOOLS = {"alex", "c2hs", "happy", "hsc2hs"}
+
+
 def flags(freeze_path, kronor_freeze_path, plan_path):
-    """The freeze file, with Kronor's flags for the packages in the plan.  cabal
-    freeze leaves out the flags of packages it found already built (Kronor's dev
-    shell has them), but CI builds them from source and must use the same flags,
-    such as aeson +ordered-keymap."""
+    """The freeze file, with Kronor's flags for the packages in the plan, and
+    Kronor's versions and flags of the build tools.  cabal freeze leaves out the
+    flags of packages it found already built (Kronor's dev shell has them), but CI
+    builds them from source and must use the same flags, such as
+    aeson +ordered-keymap."""
     text = open(freeze_path, encoding="utf-8").read()
     depends, _ = load_plan(plan_path)
     entries = constraint_entries(text)
     has_flags = {entry_package(e) for e in entries if not e.startswith("any.")}
+    has_version = {entry_package(e) for e in entries if e.startswith("any.")}
     for entry in constraint_entries(open(kronor_freeze_path, encoding="utf-8").read()):
         package = entry_package(entry)
-        if not entry.startswith("any.") and package in depends and package not in has_flags:
+        if entry.startswith("any."):
+            if package in BUILD_TOOLS and package not in has_version:
+                entries.append(entry)
+        elif (package in depends or package in BUILD_TOOLS) and package not in has_flags:
             entries.append(entry)
     entries.sort(key=lambda e: (entry_package(e), not e.startswith("any.")))
     constraints = "constraints: " + ",\n             ".join(entries)
