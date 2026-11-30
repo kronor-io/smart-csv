@@ -207,6 +207,10 @@ jobs:
       # cache restored here could be poisoned (zizmor cache-poisoning).
       - name: Build and test
         run: cabal test --project-file=cabal.project.kronor all
+      # A dependency the freeze file doesn't pin is resolved from the index, not
+      # at Kronor's version: fail until _dev/sync-kronor-versions.sh pins it.
+      - name: Check every package is pinned to Kronor's version
+        run: python3 -I _dev/kronor_versions.py pinned cabal.project.kronor.freeze dist-newstyle/cache/plan.json
 
   release:
     name: Release

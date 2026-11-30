@@ -127,7 +127,7 @@ Kronor uses the `smart-csv` library with its own dependency versions (for exampl
 cabal test --project-file=cabal.project.kronor all   # needs Kronor's GHC (see with-compiler)
 ```
 
-`cabal.project.kronor` and its freeze file hold only the packages the library uses, at Kronor's versions. When Kronor upgrades a dependency or GHC, regenerate them from Kronor's dev shell:
+`cabal.project.kronor` and its freeze file hold only the packages the library uses, at Kronor's versions and flags. Kronor's `allow-newer` exceptions are scoped to the packages that need them and never relax the library's own bounds, so a bound that rejects Kronor's version fails the job, as does a dependency the freeze file doesn't pin. When Kronor upgrades a dependency or GHC, or the library gains one, regenerate them from Kronor's dev shell:
 
 ```bash
 git -C <kronor checkout> fetch origin
