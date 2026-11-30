@@ -8,6 +8,10 @@ separately; see [docs/releases.md](../docs/releases.md).
 
 ### Breaking changes and how to migrate
 
+- **The CSV functions take a `CsvFormat`** (#24): `csvify`, `csvRowBytes`,
+  `decodeResponsePage`, `decodeResponsePageWith` and `decodeResponseRows` take
+  it first; `decodeResponseChunk` and `decodeResponseChunkWith` take it after
+  the byte limit. Pass `defaultCsvFormat` for the files they wrote before.
 - **Modules are renamed from `Kronor.SmartCsv.*` to `SmartCsv.*`** (#20), for
   example `Kronor.SmartCsv.Flatten` to `SmartCsv.Flatten`. Only the names change:
   replace the prefix in your imports.
@@ -49,6 +53,13 @@ separately; see [docs/releases.md](../docs/releases.md).
 - Version bounds on every dependency. They allow both the runner's versions and
   Kronor's (morpheus-graphql-core 0.27 and 0.28, aeson 2.2 and 2.3, containers
   0.6 and 0.7), and CI builds and tests the library with each (#21).
+- `SmartCsv.CsvFormat` (#24): `CsvFormat` with `decimalSeparator`
+  (`DecimalComma`, the default, or `DecimalPoint`) and `escapeFormulas` (off by
+  default), which writes a text cell starting with `=`, `+`, `-`, `@`, a tab, a
+  carriage return, a line feed or a full-width `＝`, `＋`, `－` or `＠` with a
+  leading `'` so spreadsheets open it as text. A cell holding a single number is
+  never escaped; a list joined from several items is text. Excel files need
+  neither setting.
 
 ## 0.1.0.0
 
