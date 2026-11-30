@@ -73,6 +73,7 @@ library
     SmartCsv.CsvFormat
     SmartCsv.Deflate
     SmartCsv.ErrorHandling
+    SmartCsv.Export
     SmartCsv.ExportFormat
     SmartCsv.Flatten
     SmartCsv.Notification
@@ -95,6 +96,8 @@ library
     , bytestring             >=0.12     && <0.13
     , cassava                >=0.5.4    && <0.6
     , containers             >=0.6.8    && <0.8
+    , http-client            >=0.7      && <0.8
+    , http-types             >=0.12     && <0.13
     , morpheus-graphql-core  >=0.27.3   && <0.29
     , rio                    >=0.1.24   && <0.2
     , scientific             >=0.3.8    && <0.4
@@ -107,7 +110,9 @@ test-suite smart-csv-test
   type:             exitcode-stdio-1.0
   ghc-options:      -main-is Test.SmartCsv.main
   main-is:          Test/SmartCsv.hs
-  other-modules:    Test.SmartCsv.Xlsx
+  other-modules:
+    Test.SmartCsv.Export
+    Test.SmartCsv.Xlsx
   hs-source-dirs:   test
   build-depends:
       aeson

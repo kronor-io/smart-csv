@@ -1,0 +1,483 @@
+{-# LANGUAGE RankNTypes #-}
+
+-- | The export engine: runs a GraphQL query page by page, writes the rows as a CSV
+-- or Excel file, and uploads the file in parts while the next pages are fetched.
+--
+-- The engine knows nothing about the service it runs in.  The host hands it, in
+-- an 'ExportHost':
+--
+-- * a 'GraphqlClient' that posts a query with the host's credentials,
+-- * an 'ObjectStore' for the file (multipart upload and a download link),
+-- * a 'ProgressStore' where it records how far the export got, and
+-- * its 'Limits'.
+--
+-- The host owns everything else: where the request is stored, how the export's
+-- status is shown, retries and notifications.  'runExport' tells it what to do
+-- next with a 'Retryable' or 'Fatal' error.  A retried export starts again from
+-- the first page: 'resetProgress' is called at the start of every attempt.
+module SmartCsv.Export
+  ( -- * What to export
+    ExportRequest (..),
+
+    -- * What the host supplies
+    ExportHost (..),
+    GraphqlClient (..),
+    ObjectStore (..),
+    UploadId (..),
+    ETag (..),
+    ProgressStore (..),
+    Progress (..),
+    Limits (..),
+    defaultLimits,
+
+    -- * Running an export
+    runExport,
+    ExportOutcome (..),
+    ExportedFile (..),
+    ExportError (..),
+
+    -- * An HTTP GraphQL client
+    httpGraphqlClient,
+  )
+where
+
+import Data.Aeson qualified as Aeson
+import Data.ByteString qualified as ByteString
+import Data.ByteString.Builder qualified as Builder
+import Data.ByteString.Lazy qualified as LByteString
+import Data.Csv.Builder qualified as Csv.Builder
+import Data.List.NonEmpty (nonEmpty)
+import Data.Morpheus.Core (parseRequest)
+import Data.Morpheus.Internal.Ext (Result (..))
+import Data.Morpheus.Types.IO (GQLRequest (..))
+import Data.Morpheus.Types.Internal.AST (ExecutableDocument (..), Operation (..), RAW, Selection (..), unpackName)
+import Data.Sequence (Seq (..))
+import Data.Sequence qualified as Seq
+import Data.Text qualified as Text
+import Network.HTTP.Client qualified as Http
+import Network.HTTP.Types qualified as Http.Types
+import RIO
+import RIO.List (headMaybe)
+import RIO.Time (UTCTime)
+import RIO.Vector qualified as Vector
+import SmartCsv.ColumnConfig (ColumnConfig, ColumnKey, OutputColumn (..))
+import SmartCsv.CsvFormat (CsvFormat)
+import SmartCsv.ErrorHandling (ErrorAction (..))
+import SmartCsv.ErrorHandling qualified as ErrorHandling
+import SmartCsv.ExportFormat (ExportFormat (..))
+import SmartCsv.ExportFormat qualified as ExportFormat
+import SmartCsv.Pagination (PaginationCursor, PaginationField)
+import SmartCsv.Pagination qualified as Pagination
+import SmartCsv.Query (EncodedResponsePage (..), GenericQuery (..))
+import SmartCsv.Query qualified as Query
+import SmartCsv.Schema qualified as Schema
+import SmartCsv.Xlsx qualified as Xlsx
+
+-- | One export: the query, how its rows become columns, and the file to write.
+data ExportRequest = ExportRequest
+  { query :: GenericQuery,
+    columnConfig :: ColumnConfig,
+    -- | Read the GraphQL schema first, to find the columns that print numbers,
+    -- so a number sent as a string still gets the file's decimal separator.
+    detectNumericColumns :: Bool,
+    exportFormat :: ExportFormat,
+    csvFormat :: CsvFormat,
+    -- | Where the file goes: the object key is this prefix, then the query's root
+    -- field and the format's extension (@payments.csv@).
+    objectKeyPrefix :: Text
+  }
+
+-- | Everything the engine needs from the service it runs in.
+data ExportHost m = ExportHost
+  { graphql :: GraphqlClient m,
+    objectStore :: ObjectStore m,
+    progressStore :: ProgressStore m,
+    limits :: Limits,
+    -- | Something worth knowing that does not stop the export.
+    logWarning :: Text -> m ()
+  }
+
+-- | Posts a request body to the GraphQL endpoint, with whatever credentials and
+-- headers the host uses.  On a 2xx response it reads the body with the given
+-- reader (called until it returns an empty chunk); any other status comes back as
+-- 'Left'.  An exception (a network error) counts as retryable.
+newtype GraphqlClient m = GraphqlClient
+  { postGraphql :: forall a. LByteString -> (IO ByteString -> IO a) -> m (Either Int a)
+  }
+
+newtype UploadId = UploadId Text
+  deriving stock (Eq, Show)
+
+newtype ETag = ETag ByteString
+  deriving stock (Eq, Show)
+
+-- | Where the file goes.  Each part but the last is at least 'partBytes' long, so
+-- an S3 bucket fits.  Exceptions count as retryable.
+data ObjectStore m = ObjectStore
+  { -- | Start a multipart upload to this key, with this content type if given.
+    startUpload :: Text -> Maybe Text -> m UploadId,
+    -- | Upload one part, numbered from 1, and return its ETag.
+    uploadPart :: UploadId -> Text -> Int -> LByteString -> m ETag,
+    completeUpload :: UploadId -> Text -> NonEmpty (Int, ETag) -> m (),
+    -- | Called, best effort, when an export fails after its upload started.
+    abortUpload :: UploadId -> Text -> m (),
+    -- | A link to download the finished file, and when the link expires.
+    presignDownload :: Text -> m (Text, UTCTime)
+  }
+
+-- | Where the host keeps an export's progress, so its users can watch it.
+data ProgressStore m = ProgressStore
+  { -- | Called at the start of every attempt: progress from an earlier attempt
+    -- no longer counts, since the export starts again from the first page.
+    resetProgress :: m (),
+    -- | Called once a part is uploaded, in part order.
+    recordProgress :: Progress -> m ()
+  }
+
+-- | How far an export got: everything up to and including part 'partsUploaded'.
+data Progress = Progress
+  { objectKey :: Text,
+    partsUploaded :: Int,
+    rowsUploaded :: Int,
+    -- | The pagination cursor of the last row uploaded, for display or debugging.
+    lastCursor :: Text
+  }
+  deriving stock (Eq, Show)
+
+data Limits = Limits
+  { -- | Rows asked for per GraphQL request.
+    pageSize :: Int,
+    -- | More rows than this fails the export.  An Excel file also stops at the
+    -- most rows a sheet holds.
+    maxRows :: Int,
+    -- | The whole export, in seconds; 'Nothing' for no limit.
+    timeoutSeconds :: Maybe Int,
+    -- | Bytes a GraphQL response may add to a page before it ends early (the
+    -- next page goes on from the last row read).
+    responseChunkBytes :: Int64,
+    -- | The size an upload part grows to before it is sent.  S3 needs 5 MiB.
+    partBytes :: Int64,
+    -- | Parts uploaded at the same time, while the next pages are fetched.
+    uploadConcurrency :: Int,
+    -- | zlib level for Excel files.
+    xlsxCompressionLevel :: Int
+  }
+  deriving stock (Eq, Show)
+
+-- | The runner's settings, apart from the ones every host sets itself.
+defaultLimits :: Int -> Int -> Maybe Int -> Limits
+defaultLimits pageSize maxRows timeoutSeconds =
+  Limits
+    { pageSize,
+      maxRows,
+      timeoutSeconds,
+      responseChunkBytes = 5_242_880,
+      partBytes = 5_242_880,
+      uploadConcurrency = 3,
+      -- zlib's default: about 10 ms per 1000 rows, on the fetch path.
+      xlsxCompressionLevel = 6
+    }
+
+data ExportOutcome
+  = Exported ExportedFile
+  | -- | The query returned no rows, so there is no file.
+    NothingToExport
+  deriving stock (Eq, Show)
+
+data ExportedFile = ExportedFile
+  { objectKey :: Text,
+    downloadLink :: Text,
+    linkExpiresAt :: UTCTime,
+    rowCount :: Int
+  }
+  deriving stock (Eq, Show)
+
+-- | Why an export stopped.  A retryable error may go away if the export runs
+-- again (a network error, an error from the GraphQL server); a fatal one won't
+-- (an invalid query, too many rows).  The message is meant for the export's user.
+data ExportError
+  = Retryable Text
+  | Fatal Text
+  deriving stock (Eq, Show)
+
+newtype ExportFailed = ExportFailed ExportError
+  deriving stock (Show)
+  deriving anyclass (Exception)
+
+failWith :: (MonadIO m) => ExportError -> m a
+failWith = throwIO . ExportFailed
+
+failWithAction :: (MonadIO m) => ErrorAction -> m a
+failWithAction = \case
+  Retry message -> failWith (Retryable message)
+  Giveup message -> failWith (Fatal message)
+
+-- | A page as it goes into the file.
+data FilePage = FilePage
+  { bytes :: LByteString,
+    rowCount :: Int,
+    cursor :: PaginationCursor
+  }
+
+-- | How rows become a file of one format.
+data FileWriter = FileWriter
+  { -- | Bytes that open the file, ahead of the first row.
+    opening :: LByteString,
+    encodeRow :: Aeson.Value -> LByteString,
+    -- | Turn a page's encoded rows into the file's bytes.
+    writePage :: LByteString -> IO LByteString,
+    -- | Bytes that close the file, after the last row.
+    closing :: IO LByteString,
+    rowLimit :: Int
+  }
+
+-- | A part on its way to the object store.
+data PendingPart = PendingPart
+  { partNumber :: Int,
+    rowsThroughPart :: Int,
+    cursor :: PaginationCursor,
+    upload :: Async ETag
+  }
+
+-- | Run one export to the end.
+runExport :: forall m. (MonadUnliftIO m) => ExportHost m -> ExportRequest -> m (Either ExportError ExportOutcome)
+runExport host request = do
+  uploadRef <- newIORef Nothing
+  pendingRef <- newIORef Seq.empty
+  uploadedRef <- newIORef []
+  let limits = host.limits
+      withTimeout action = case limits.timeoutSeconds of
+        Just seconds | seconds > 0 ->
+          timeout (seconds * 1_000_000) action
+            >>= maybe (failWith (Fatal ("CSV generation exceeded timeout: maximum is " <> tshow seconds <> " seconds"))) pure
+        _ -> action
+      cleanUp = do
+        readIORef pendingRef >>= traverse_ (cancel . (.upload))
+        readIORef uploadRef >>= traverse_ \(uploadId, objectKey) ->
+          void (tryAny (host.objectStore.abortUpload uploadId objectKey))
+  result <- tryAny (withTimeout (export host request uploadRef pendingRef uploadedRef))
+  case result of
+    Right outcome -> pure (Right outcome)
+    Left exception -> do
+      cleanUp
+      pure $ Left case fromException exception of
+        Just (ExportFailed exportError) -> exportError
+        Nothing -> Retryable (Text.pack (displayException exception))
+
+export ::
+  forall m.
+  (MonadUnliftIO m) =>
+  ExportHost m ->
+  ExportRequest ->
+  IORef (Maybe (UploadId, Text)) ->
+  IORef (Seq PendingPart) ->
+  -- | Parts uploaded so far, newest first.
+  IORef [(Int, ETag)] ->
+  m ExportOutcome
+export host request uploadRef pendingRef uploadedRef = do
+  rootSelection <- either (failWith . Fatal) pure (rootSelectionOf request.query)
+  let limits = host.limits
+      root = unpackName rootSelection.selectionName
+      objectKey = request.objectKeyPrefix <> root <> "." <> ExportFormat.exportFormatExtension request.exportFormat
+      contentType = ExportFormat.exportFormatContentType request.exportFormat
+      -- Cells are keyed by column, not header: two columns can share a header.
+      fileColumns = Pagination.inferColumns request.columnConfig rootSelection
+      headers = Vector.fromList ((.header) <$> fileColumns)
+      columnKeys = Vector.fromList ((.key) <$> fileColumns)
+      paginationFields = Query.resolvePaginationFields request.query
+  columnConfig <-
+    if request.detectNumericColumns
+      then markNumericColumns host request.columnConfig rootSelection
+      else pure request.columnConfig
+  writer <- liftIO (fileWriter limits request.exportFormat request.csvFormat columnConfig root headers columnKeys (length fileColumns))
+  host.progressStore.resetProgress
+
+  let fetchPage :: Maybe PaginationCursor -> m (Maybe FilePage)
+      fetchPage mCursor = do
+        page <- fetchResponsePage host.graphql limits root writer.encodeRow paginationFields request.query mCursor
+        for page.lastRawRow \lastRow -> do
+          cursor <- either (failWithAction . ErrorHandling.classifyCursorError) pure (Pagination.extractCursorValue rootSelection paginationFields lastRow)
+          bytes <- liftIO (writer.writePage page.encodedRows)
+          pure FilePage {bytes, rowCount = page.rowCount, cursor}
+
+      -- Upload a part in the background; with too many in flight, wait for the
+      -- oldest first and record it.
+      sendPart :: Int -> Int -> PaginationCursor -> LByteString -> m ()
+      sendPart partNumber rowsThroughPart cursor bytes = do
+        uploadId <-
+          readIORef uploadRef >>= \case
+            Just (uploadId, _) -> pure uploadId
+            Nothing -> do
+              uploadId <- host.objectStore.startUpload objectKey contentType
+              writeIORef uploadRef (Just (uploadId, objectKey))
+              pure uploadId
+        inFlight <- readIORef pendingRef
+        when (Seq.length inFlight >= max 1 limits.uploadConcurrency) (void finishOldest)
+        upload <- async (host.objectStore.uploadPart uploadId objectKey partNumber bytes)
+        modifyIORef' pendingRef (Seq.|> PendingPart {partNumber, rowsThroughPart, cursor, upload})
+
+      -- Wait for the oldest part in flight; False when none is left.
+      finishOldest :: m Bool
+      finishOldest =
+        readIORef pendingRef >>= \case
+          Empty -> pure False
+          oldest :<| rest -> do
+            eTag <- wait oldest.upload
+            writeIORef pendingRef rest
+            modifyIORef' uploadedRef ((oldest.partNumber, eTag) :)
+            host.progressStore.recordProgress
+              Progress
+                { objectKey,
+                  partsUploaded = oldest.partNumber,
+                  rowsUploaded = oldest.rowsThroughPart,
+                  lastCursor = Pagination.encodePaginationCursor oldest.cursor
+                }
+            pure True
+
+      finishAll :: m ()
+      finishAll = finishOldest >>= \more -> when more finishAll
+
+      -- Pages go into the current part until it is big enough to send.  The
+      -- first part opens with the file's opening bytes (the CSV header).
+      go :: Int -> Int -> LByteString -> Maybe PaginationCursor -> m ExportOutcome
+      go partNumber rowsSoFar partSoFar mCursor =
+        fetchPage mCursor >>= \case
+          Nothing -> case mCursor of
+            Nothing -> pure NothingToExport
+            Just cursor -> do
+              closing <- liftIO writer.closing
+              let lastPart = partSoFar <> closing
+              unless (LByteString.null lastPart) (sendPart partNumber rowsSoFar cursor lastPart)
+              finishAll
+              complete rowsSoFar
+          Just page -> do
+            let rows = rowsSoFar + page.rowCount
+                part = partSoFar <> page.bytes
+            when (rows > writer.rowLimit)
+              $ failWith (Fatal ("CSV generation exceeded row limit: processed " <> tshow rows <> " rows, maximum is " <> tshow writer.rowLimit))
+            if LByteString.length part >= limits.partBytes
+              then do
+                sendPart partNumber rows page.cursor part
+                go (partNumber + 1) rows mempty (Just page.cursor)
+              else go partNumber rows part (Just page.cursor)
+
+      complete :: Int -> m ExportOutcome
+      complete rowCount =
+        readIORef uploadRef >>= \case
+          Nothing -> pure NothingToExport
+          Just (uploadId, _) -> do
+            uploaded <- readIORef uploadedRef
+            parts <- maybe (failWith (Fatal "No parts were uploaded")) pure (nonEmpty (reverse uploaded))
+            host.objectStore.completeUpload uploadId objectKey parts
+            writeIORef uploadRef Nothing
+            (downloadLink, linkExpiresAt) <- host.objectStore.presignDownload objectKey
+            pure (Exported ExportedFile {objectKey, downloadLink, linkExpiresAt, rowCount})
+
+  go 1 0 writer.opening Nothing
+
+-- | The query's first root field: its name is the file's name, and its
+-- selection gives the file's columns.
+rootSelectionOf :: GenericQuery -> Either Text (Selection RAW)
+rootSelectionOf genericQuery =
+  case parseRequest GQLRequest {query = genericQuery.query, operationName = Nothing, variables = Nothing} of
+    Success executableDocument _ ->
+      maybe (Left "SelectionSet is empty, could not infer root query") Right (headMaybe (toList executableDocument.operation.operationSelection))
+    Failure errors -> Left ("The query is not valid GraphQL: " <> decodeUtf8Lenient (toStrictBytes (Aeson.encode errors)))
+
+fileWriter :: Limits -> ExportFormat -> CsvFormat -> ColumnConfig -> Text -> Vector Text -> Vector ColumnKey -> Int -> IO FileWriter
+fileWriter limits exportFormat csvFormat columnConfig root headers columnKeys columnCount =
+  case exportFormat of
+    Csv ->
+      pure
+        FileWriter
+          { opening = Builder.toLazyByteString (Csv.Builder.encodeHeader (encodeUtf8 <$> headers)),
+            encodeRow = Query.csvRowBytes csvFormat columnConfig root columnKeys,
+            writePage = pure,
+            closing = pure mempty,
+            rowLimit = limits.maxRows
+          }
+    Xlsx -> do
+      either (throwIO . ExportFailed . Fatal) pure (Xlsx.checkColumnCount columnCount)
+      let styles = Xlsx.mkXlsxStyles columnConfig
+      (opening, archive, firstEntry) <- Xlsx.startArchive limits.xlsxCompressionLevel root styles headers
+      -- Each page is compressed into the sheet as it arrives.
+      sheetEntryRef <- newIORef firstEntry
+      pure
+        FileWriter
+          { opening,
+            encodeRow = Xlsx.xlsxRowBytes columnConfig styles columnKeys,
+            writePage = \rows -> do
+              (segment, sheetEntry) <- readIORef sheetEntryRef >>= \entry -> Xlsx.appendRows archive entry rows
+              unless (Xlsx.archiveFits archive sheetEntry)
+                $ throwIO (ExportFailed (Fatal "Excel file exceeded 4 GB, the most an XLSX file without ZIP64 can hold"))
+              writeIORef sheetEntryRef sheetEntry
+              pure segment,
+            closing = Xlsx.finishArchive archive =<< readIORef sheetEntryRef,
+            rowLimit = min limits.maxRows Xlsx.excelMaxDataRows
+          }
+
+-- | One GraphQL request for the page after @mCursor@.
+fetchResponsePage ::
+  (MonadIO m) =>
+  GraphqlClient m ->
+  Limits ->
+  Text ->
+  (Aeson.Value -> LByteString) ->
+  NonEmpty PaginationField ->
+  GenericQuery ->
+  Maybe PaginationCursor ->
+  m EncodedResponsePage
+fetchResponsePage client limits root encodeRow paginationFields genericQuery mCursor = do
+  let body = Query.buildRequestBody paginationFields limits.pageSize mCursor genericQuery
+  postGraphql client body (Query.encodeResponseChunkWith limits.responseChunkBytes root encodeRow) >>= \case
+    Left status -> failWithAction (ErrorHandling.classifyHttpStatusError status)
+    Right (Left decodeError) -> failWithAction (ErrorHandling.classifyJsonDecodeError decodeError)
+    Right (Right (Left responseError)) -> failWithAction (ErrorHandling.classifyResponseError responseError)
+    Right (Right (Right page)) -> pure page
+
+-- | Flag the columns that print a numeric scalar, read from the schema of the
+-- role that runs the query.  When the schema can't be read, the export goes on
+-- without it, and numbers sent as strings keep their decimal point.
+markNumericColumns :: (MonadUnliftIO m) => ExportHost m -> ColumnConfig -> Selection RAW -> m ColumnConfig
+markNumericColumns host columnConfig rootSelection = do
+  response <- tryAny (postGraphql host.graphql Schema.introspectionRequestBody readWholeBody)
+  let schema = case response of
+        Left exception -> Left (displayException exception)
+        Right (Left status) -> Left ("HTTP status " <> show status)
+        Right (Right body) -> Aeson.eitherDecodeStrict body >>= Schema.parseIntrospectionResponse
+  case schema of
+    Left err -> do
+      host.logWarning ("Could not read the GraphQL schema, numbers sent as strings keep their decimal point: " <> Text.pack err)
+      pure columnConfig
+    Right schemaTypes ->
+      pure (Schema.markNumericColumns (Schema.numericColumns schemaTypes columnConfig rootSelection) columnConfig)
+
+readWholeBody :: IO ByteString -> IO ByteString
+readWholeBody readChunk = go []
+  where
+    go chunks =
+      readChunk >>= \chunk ->
+        if ByteString.null chunk
+          then pure (mconcat (reverse chunks))
+          else go (chunk : chunks)
+
+-- | A 'GraphqlClient' over HTTP: POSTs to @url@ with these headers (for example
+-- @Authorization@) and @Content-Type: application/json@.
+httpGraphqlClient :: (MonadIO m) => Http.Manager -> Text -> [Http.Types.Header] -> Either Text (GraphqlClient m)
+httpGraphqlClient manager url headers = do
+  request0 <- either (const (Left ("Not a valid GraphQL URL: " <> url))) Right (Http.parseRequest @(Either SomeException) (Text.unpack url))
+  pure
+    GraphqlClient
+      { postGraphql = \body readBody -> do
+          let request =
+                request0
+                  { Http.method = "POST",
+                    Http.requestBody = Http.RequestBodyLBS body,
+                    Http.requestHeaders = ("Content-Type", "application/json") : headers
+                  }
+          liftIO $ Http.withResponse request manager \response -> do
+            let status = Http.Types.statusCode (Http.responseStatus response)
+            if status < 200 || status >= 300
+              then pure (Left status)
+              else Right <$> readBody (Http.responseBody response)
+      }

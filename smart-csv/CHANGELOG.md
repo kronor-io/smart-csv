@@ -60,6 +60,13 @@ separately; see [docs/releases.md](../docs/releases.md).
   leading `'` so spreadsheets open it as text. A cell holding a single number is
   never escaped; a list joined from several items is text. Excel files need
   neither setting.
+- `SmartCsv.Export`, the export engine: `runExport` runs a query page by page,
+  writes a CSV or Excel file and uploads it in parts while the next pages are
+  fetched. The host supplies an `ExportHost`: a `GraphqlClient`
+  (`httpGraphqlClient` for HTTP), an `ObjectStore`, a `ProgressStore` and
+  `Limits`. It returns `Exported`, `NothingToExport`, or a `Retryable` or `Fatal`
+  error. See [docs/engine.md](../docs/engine.md). New dependencies: `http-client`
+  and `http-types`.
 
 ## 0.1.0.0
 

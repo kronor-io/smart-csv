@@ -24,7 +24,7 @@ Worker (Streamly dequeuer)  →  Query Hasura GraphQL  →  Flatten to CSV
 
 The project is split into two Cabal packages:
 
-- **smart-csv** — Library with CSV generation primitives: validation, pagination, JSON flattening, column config and Excel output. It has no database code, so another service can use it with its own tables.
+- **smart-csv** — Library with CSV generation primitives (validation, pagination, JSON flattening, column config and Excel output) and the export engine that runs them (`SmartCsv.Export`, see [docs/engine.md](docs/engine.md)). It has no database code, so another service can use it with its own tables.
 - **smart-csv-runner** — Binary containing the REST API server and background job worker, with the database statements (via [hasql-th](https://hackage.haskell.org/package/hasql-th) compile-time–checked SQL), S3 upload, email delivery, and OpenTelemetry tracing.
 
 ## Prerequisites (development only)
