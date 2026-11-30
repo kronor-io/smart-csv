@@ -57,8 +57,9 @@ separately; see [docs/releases.md](../docs/releases.md).
   (`DecimalComma`, the default, or `DecimalPoint`) and `escapeFormulas` (off by
   default), which writes a text cell starting with `=`, `+`, `-`, `@`, a tab, a
   carriage return, a line feed or a full-width `＝`, `＋`, `－` or `＠` with a
-  leading `'` so spreadsheets open it as text. Cells that start with a number
-  are never escaped. Excel files need neither setting.
+  leading `'` so spreadsheets open it as text. A cell holding a single number is
+  never escaped; a list joined from several items is text. Excel files need
+  neither setting.
 
 ## 0.1.0.0
 

@@ -107,6 +107,9 @@ tests =
       testCase "csvify escapes text cells that start like a formula" testCsvifyEscapesFormulas,
       testCase "csvify never escapes cells that start with a number" testCsvifyEscapingSkipsNumbers,
       testCase "csvify escapes a string that isn't a number in a numeric column" testCsvifyEscapesNonNumberInNumericColumn,
+      testCase "csvify escapes a numeric column's number that starts with a tab" testCsvifyEscapesTabbedNumber,
+      testCase "csvify escapes a list that starts with a number" testCsvifyEscapesListStartingWithNumber,
+      testCase "csvify by default changes the decimal point of any string in a numeric column" testCsvifyDefaultNumericColumnString,
       testCase "csvRowBytes quotes an escaped cell like any other" testCsvRowBytesEscapedQuoting,
       testCase "escapeFormula prefixes only cells that start with a formula character" testEscapeFormula,
       testCase "introspectionRequestBody is a valid GraphQL query" testIntrospectionRequestBodyParses,
@@ -1036,7 +1039,7 @@ testCsvifyEscapingSkipsNumbers = do
           [ ("amount", Aeson.Number (-5)),
             ("balance", Aeson.String "-5.25"),
             ("fee", Aeson.String "-1.5"),
-            ("refunds", Aeson.toJSON [Aeson.Number (-1), Aeson.Number 2]),
+            ("refunds", Aeson.toJSON [Aeson.Number (-1)]),
             ("approved", Aeson.Bool True)
           ]
   csvifyByHeaderWith escaping config "orders" row
@@ -1044,7 +1047,7 @@ testCsvifyEscapingSkipsNumbers = do
       [ ("amount", "-5"),
         ("balance", "-5,25"),
         ("fee", "-1,50"),
-        ("refunds", "-1, 2"),
+        ("refunds", "-1"),
         ("approved", "True")
       ]
 
@@ -1053,6 +1056,31 @@ testCsvifyEscapesNonNumberInNumericColumn = do
   let config = Map.fromList [("balance", ColumnSettings Nothing Nothing Nothing True Nothing)]
   csvifyByHeaderWith escaping config "orders" (Aeson.object [("balance", Aeson.String "=1.5+1")])
     @?= Map.fromList [("balance", "'=1.5+1")]
+
+testCsvifyEscapesTabbedNumber :: IO ()
+testCsvifyEscapesTabbedNumber = do
+  let config = Map.fromList [("balance", ColumnSettings Nothing Nothing Nothing True Nothing)]
+  csvifyByHeaderWith escaping config "orders" (Aeson.object [("balance", Aeson.String "\t5.25")])
+    @?= Map.fromList [("balance", "'\t5.25")]
+
+testCsvifyEscapesListStartingWithNumber :: IO ()
+testCsvifyEscapesListStartingWithNumber =
+  csvifyByHeaderWith escaping mempty "orders" row
+    @?= Map.fromList [("notes", "'-1, memo"), ("amounts", "'-1, 2")]
+  where
+    row =
+      Aeson.object
+        [ ("notes", Aeson.toJSON [Aeson.Number (-1), Aeson.String "memo"]),
+          ("amounts", Aeson.toJSON [Aeson.Number (-1), Aeson.Number 2])
+        ]
+
+-- | Without escaping, a numeric column's string isn't parsed: its decimal points
+-- become commas, as they always have.
+testCsvifyDefaultNumericColumnString :: IO ()
+testCsvifyDefaultNumericColumnString = do
+  let config = Map.fromList [("balance", ColumnSettings Nothing Nothing Nothing True Nothing)]
+  csvifyByHeader config "orders" (Aeson.object [("balance", Aeson.String "N.A.")])
+    @?= Map.fromList [("balance", "N,A,")]
 
 testCsvRowBytesEscapedQuoting :: IO ()
 testCsvRowBytesEscapedQuoting =

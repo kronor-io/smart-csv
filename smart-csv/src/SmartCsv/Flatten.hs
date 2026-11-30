@@ -12,6 +12,7 @@ import Data.Aeson qualified as Aeson
 import Data.Aeson.Key qualified as Aeson.Key
 import Data.Aeson.KeyMap qualified as Aeson.KeyMap
 import Data.ByteString.Char8 qualified as ByteString.Char8
+import Data.Char (isSpace)
 import Data.Csv qualified as Csv
 import Data.Map.Strict qualified as Map
 import Data.Morpheus.Types.Internal.AST (RAW, Selection (..), SelectionContent (..), unpackName)
@@ -19,7 +20,6 @@ import Data.Scientific (FPFormat (Fixed), Scientific, formatScientific, scientif
 import Data.Text qualified as Text
 import Data.Vector qualified
 import RIO
-import RIO.List (headMaybe)
 import SmartCsv.ColumnConfig (ColumnConfig, ColumnKey, OutputColumn (..), outputColumns)
 import SmartCsv.CsvFormat (CsvFormat (..), escapeFormula, withDecimalSeparator)
 
@@ -73,11 +73,13 @@ csvify csvFormat colConfig _ (Aeson.Object (Aeson.KeyMap.toMapText -> obj)) =
             Just sc -> Just (otherCell (formatNumeric column sc))
             Nothing -> Just (textCell (Csv.toField t))
         -- A number Hasura sent as a string keeps its own digits (the scale of the
-        -- database column), only the decimal point changes.  A string that isn't
-        -- a number is text, even in a numeric column.
+        -- database column), only the decimal point changes.  When formulas are
+        -- escaped, only a string that reads as a number and has no spaces or line
+        -- breaks counts as one; anything else is text.  Without escaping it isn't
+        -- parsed at all, so the default output stays as it always was.
         Nothing
           | column.numeric,
-            Just (_ :: Scientific) <- readMaybe (Text.unpack t) ->
+            not csvFormat.escapeFormulas || isPlainNumber t ->
               Just (otherCell (Csv.toField (withSeparator (Text.unpack t))))
           | otherwise -> Just (textCell (Csv.toField t))
     renderLeaf column (Aeson.Number sc) = Just (otherCell (formatNumeric column sc))
@@ -86,15 +88,18 @@ csvify csvFormat colConfig _ (Aeson.Object (Aeson.KeyMap.toMapText -> obj)) =
     renderLeaf _ (Aeson.Array _) = Nothing
     renderLeaf _ (Aeson.Object _) = Nothing
 
-    -- An array's cell starts with its first item, so that item decides whether
-    -- the cell starts with text.
+    -- An array of one item is that item.  Several items joined with commas are
+    -- a list, not a number, even when the first one is a number: @-1, memo@.
     renderValue :: OutputColumn -> Aeson.Value -> Maybe Rendered
     renderValue column (Aeson.Array array) =
       let renderedItems = mapMaybe renderArrayItem (toList array)
        in Just
             Rendered
               { field = ByteString.Char8.intercalate ", " ((.field) <$> renderedItems),
-                startsWithText = maybe False (.startsWithText) (headMaybe renderedItems)
+                startsWithText = case renderedItems of
+                  [] -> False
+                  [item] -> item.startsWithText
+                  _ -> True
               }
       where
         renderArrayItem Aeson.Null = Nothing
@@ -102,6 +107,12 @@ csvify csvFormat colConfig _ (Aeson.Object (Aeson.KeyMap.toMapText -> obj)) =
           rendered <- renderValue column value
           if ByteString.Char8.null rendered.field then Nothing else Just rendered
     renderValue column value = resolveValue column.dataPath value >>= renderLeaf column
+
+    -- Spaces and line breaks are left out because the number parser skips them:
+    -- a leading tab would otherwise reach the file unescaped.
+    isPlainNumber :: Text -> Bool
+    isPlainNumber t =
+      not (Text.any isSpace t) && isJust (readMaybe (Text.unpack t) :: Maybe Scientific)
 
     cellField :: Rendered -> Csv.Field
     cellField rendered
