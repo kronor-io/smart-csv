@@ -27,6 +27,7 @@ import SmartCsv.Query (DecodedResponsePage (..), GenericQuery (..), ResponseErro
 import SmartCsv.Schema (SchemaTypes (..), introspectionRequestBody, markNumericColumns, numericColumns, parseIntrospectionResponse)
 import SmartCsv.TokenClaims (HasuraRoleError (..), ParsedTokenClaims (..), TokenClaimsError (..), parseTokenClaims, selectHasuraRole)
 import SmartCsv.Validation qualified as SmartCsvValidation
+import Test.SmartCsv.Export qualified
 import Test.SmartCsv.Xlsx (byHeader)
 import Test.SmartCsv.Xlsx qualified
 import Test.Tasty (TestTree, defaultMain, testGroup)
@@ -125,7 +126,8 @@ tests =
       testCase "extractCursorValue returns error when pagination field is not selected" testExtractCursorMissingSelection,
       testCase "extractCursorValue reads the cursor whatever columns the file prints" testExtractCursorIgnoresColumns,
       testCase "decodeResponseRows with empty config uses alias ids" testDecodeResponseRowsPassThrough,
-      Test.SmartCsv.Xlsx.tests
+      Test.SmartCsv.Xlsx.tests,
+      Test.SmartCsv.Export.tests
     ]
 
 testCsvify :: IO ()

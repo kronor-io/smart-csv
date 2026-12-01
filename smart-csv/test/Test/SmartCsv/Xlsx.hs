@@ -1,4 +1,4 @@
-module Test.SmartCsv.Xlsx (tests, byHeader) where
+module Test.SmartCsv.Xlsx (tests, byHeader, ZipFile (..), readZip) where
 
 import Codec.Compression.Zlib.Raw qualified as Raw
 import Data.Aeson qualified as Aeson
