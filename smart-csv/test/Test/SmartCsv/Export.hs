@@ -8,6 +8,7 @@ import Data.ByteString qualified as ByteString
 import Data.ByteString.Lazy qualified as LByteString
 import Data.Map.Strict qualified as Map
 import Data.Text qualified as Text
+import Network.HTTP.Client qualified as Http
 import RIO
 import RIO.List (find, lastMaybe)
 import RIO.Time (UTCTime (..), fromGregorian)
@@ -49,7 +50,14 @@ tests =
       testCase "an offset on the root is fatal before any request" testOffset,
       testCase "distinct_on on the root is fatal before any request" testDistinctOn,
       testCase "a root limit other than $rowLimit is fatal before any request" testOwnLimit,
-      testCase "a timeout of zero is fatal before any request" testZeroTimeout
+      testCase "a timeout of zero is fatal before any request" testZeroTimeout,
+      testCase "an empty order_by is fatal before any request" testEmptyOrder,
+      testCase "an $orderBy that is empty, null or missing is fatal before any request" testEmptyOrderVariable,
+      testCase "a root that doesn't use $paginationCondition is fatal before any request" testNoPaginationCondition,
+      testCase "$paginationCondition may sit inside the root's where" testNestedPaginationCondition,
+      testCase "an HTTP exception's headers stay out of the log and the error" testHttpExceptionLogged,
+      testCase "the link is signed again after the upload completes" testLinkSignedAfterCompletion,
+      testCase "if signing again fails, the first link is returned" testFirstLinkFallback
     ]
 
 -- | What the fake host saw.  Parts are uploaded from several threads, so
@@ -61,7 +69,12 @@ data Fake = Fake
     partsStarted :: IORef Int,
     -- | The numbers of the parts that began uploading, in any order.
     partNumbersStarted :: IORef [Int],
-    partsCancelled :: IORef Int,
+    -- | The numbers of the parts cancelled while uploading.
+    partsCancelled :: IORef [Int],
+    -- | The stuck part has entered the stretch where it ignores cancellation.
+    stuckEntered :: IORef Bool,
+    -- | Presigning and completing, in order.
+    storeCalls :: IORef [Text],
     parts :: IORef (Map Int LByteString),
     objects :: IORef (Map Text LByteString),
     progress :: IORef [Progress],
@@ -83,7 +96,13 @@ data Responses = Responses
     -- | This part takes two seconds to upload and ignores cancellation meanwhile.
     stuckPart :: Maybe Int,
     loggerHangs :: Bool,
-    loggerFails :: Bool
+    loggerFails :: Bool,
+    -- | Signing fails once the upload is complete.
+    presignFailsAfterCompletion :: Bool,
+    -- | Parts fail with this exception.
+    uploadException :: Maybe SomeException,
+    -- | Runs before the answer to the GraphQL request with this number (from 1).
+    beforeRequest :: Int -> IO ()
   }
 
 responses :: [Either Int LByteString] -> Responses
@@ -97,14 +116,17 @@ responses pages =
       abortHangs = False,
       stuckPart = Nothing,
       loggerHangs = False,
-      loggerFails = False
+      loggerFails = False,
+      presignFailsAfterCompletion = False,
+      uploadException = Nothing,
+      beforeRequest = const (pure ())
     }
 
 bump :: IORef Int -> IO ()
 bump counter = atomicModifyIORef' counter \n -> (n + 1, ())
 
 newFakeHost :: Responses -> Limits -> IO (Fake, ExportHost IO)
-newFakeHost Responses {pages, delay, uploadDelay, failUploads, failPresign, abortHangs, stuckPart, loggerHangs, loggerFails} limits = do
+newFakeHost Responses {pages, delay, uploadDelay, failUploads, failPresign, abortHangs, stuckPart, loggerHangs, loggerFails, presignFailsAfterCompletion, uploadException, beforeRequest} limits = do
   fake <-
     Fake
       <$> newIORef []
@@ -112,7 +134,9 @@ newFakeHost Responses {pages, delay, uploadDelay, failUploads, failPresign, abor
       <*> newIORef 0
       <*> newIORef 0
       <*> newIORef []
-      <*> newIORef 0
+      <*> newIORef []
+      <*> newIORef False
+      <*> newIORef []
       <*> newIORef mempty
       <*> newIORef mempty
       <*> newIORef []
@@ -122,7 +146,8 @@ newFakeHost Responses {pages, delay, uploadDelay, failUploads, failPresign, abor
   let graphql =
         GraphqlClient
           { postGraphql = \body readBody -> do
-              modifyIORef' fake.requests (<> [body])
+              number <- atomicModifyIORef' fake.requests \sent -> (sent <> [body], length sent + 1)
+              beforeRequest number
               when (delay > 0) (threadDelay delay)
               next <- atomicModifyIORef' remaining \case
                 [] -> ([], Right (page []))
@@ -137,15 +162,19 @@ newFakeHost Responses {pages, delay, uploadDelay, failUploads, failPresign, abor
               bump fake.uploadsStarted
               pure (UploadId "upload-1"),
             uploadPart = \_ _ partNumber bytes -> do
-              bump fake.partsStarted
-              atomicModifyIORef' fake.partNumbersStarted \started -> (partNumber : started, ())
-              if stuckPart == Just partNumber
-                then uninterruptibleMask_ (threadDelay 2_000_000)
-                else when (uploadDelay > 0) (threadDelay uploadDelay `onException` bump fake.partsCancelled)
-              when failUploads (throwString "connection reset by 10.0.0.1, x-hasura-admin-secret: hunter2")
+              let record = atomicModifyIORef' fake.partsCancelled \cancelled -> (partNumber : cancelled, ())
+              flip onException record do
+                bump fake.partsStarted
+                atomicModifyIORef' fake.partNumbersStarted \started -> (partNumber : started, ())
+                if stuckPart == Just partNumber
+                  then uninterruptibleMask_ (writeIORef fake.stuckEntered True >> threadDelay 2_000_000)
+                  else when (uploadDelay > 0) (threadDelay uploadDelay)
+              when failUploads (throwString "connection reset")
+              for_ uploadException throwIO
               atomicModifyIORef' fake.parts \stored -> (Map.insert partNumber bytes stored, ())
               pure (ETag ("etag-" <> encodeUtf8 (tshow partNumber))),
             completeUpload = \_ key partList -> do
+              modifyIORef' fake.storeCalls (<> ["complete"])
               stored <- readIORef fake.parts
               let file = mconcat [Map.findWithDefault mempty number stored | (number, _) <- toList partList]
               modifyIORef' fake.objects (Map.insert key file),
@@ -153,7 +182,10 @@ newFakeHost Responses {pages, delay, uploadDelay, failUploads, failPresign, abor
               when abortHangs (forever (threadDelay 1_000_000))
               bump fake.uploadsAborted,
             presignDownload = \key -> do
+              modifyIORef' fake.storeCalls (<> ["presign"])
               when failPresign (throwString "presigning failed")
+              completed <- Map.member key <$> readIORef fake.objects
+              when (presignFailsAfterCompletion && completed) (throwString "presigning failed")
               pure ("https://files.example/" <> key, linkExpiry)
           }
       progressStore =
@@ -192,12 +224,15 @@ request :: ExportFormat -> ExportRequest
 request = requestFor paymentsQuery
 
 requestFor :: Text -> ExportFormat -> ExportRequest
-requestFor queryText exportFormat =
+requestFor = requestOrderedBy (Just (Aeson.toJSON [Aeson.object ["id" .= ("asc" :: Text)]]))
+
+requestOrderedBy :: Maybe Aeson.Value -> Text -> ExportFormat -> ExportRequest
+requestOrderedBy orderBy queryText exportFormat =
   ExportRequest
     { query =
         GenericQuery
           { paginationKey = Just "id",
-            orderBy = Just (Aeson.toJSON [Aeson.object ["id" .= ("asc" :: Text)]]),
+            orderBy,
             query = queryText,
             variables = Aeson.object []
           },
@@ -416,7 +451,8 @@ testStalledAbort = do
   (fake, host) <- newFakeHost (responses threePages) {failUploads = True, abortHangs = True} limits
   outcome <- timeout 10_000_000 (runExport host (request Csv))
   outcome @?= Just (Left temporaryFailure)
-  eventuallyWarned fake (== stoppedWaiting)
+  -- The abort's own deadline releases the cleanup's thread.
+  eventuallyWarned fake (== "Gave up aborting the upload: it took more than 1 seconds")
 
 testCancellation :: IO ()
 testCancellation = do
@@ -427,7 +463,7 @@ testCancellation = do
   started @?= Just ()
   cancel running
   -- 'cancel' returns once the export has finished, its cleanup included.
-  readIORef fake.partsCancelled >>= \n -> assertBool "the uploading parts are cancelled" (n > 0)
+  readIORef fake.partsCancelled >>= \cancelled -> assertBool "the uploading parts are cancelled" (not (null cancelled))
   readIORef fake.uploadsAborted >>= (@?= 1)
   readIORef fake.parts >>= (@?= mempty)
   where
@@ -439,10 +475,12 @@ stoppedWaiting = "Stopped waiting for the upload to be aborted after 1 seconds; 
 -- | Wait, up to ten seconds, until a check holds.
 eventually :: String -> IO Bool -> IO ()
 eventually what check = do
-  held <- timeout 10_000_000 (untilM check)
+  held <- timeout 10_000_000 (untilTrue check)
   assertBool what (isJust held)
-  where
-    untilM c = c >>= \done -> unless done (threadDelay 10_000 >> untilM c)
+
+-- | Poll until a check holds.
+untilTrue :: IO Bool -> IO ()
+untilTrue check = check >>= \done -> unless done (threadDelay 10_000 >> untilTrue check)
 
 -- | Warnings are logged from their own thread: wait for one.
 eventuallyWarned :: Fake -> (Text -> Bool) -> IO ()
@@ -460,10 +498,21 @@ rowLimitOfTwo = Fatal "CSV generation exceeded row limit: processed 3 rows, maxi
 testStuckPart :: IO ()
 testStuckPart = do
   let limits = limitsFor {partBytes = 1, maxRows = 2, cleanupSeconds = 1}
-  (fake, host) <- newFakeHost (responses oneRowPages) {uploadDelay = 60_000_000, stuckPart = Just 1} limits
+  fakeRef <- newIORef Nothing
+  let -- The third page, past the row limit, waits until part 1 ignores
+      -- cancellation and part 2 is uploading.
+      bothUploading 3 =
+        readIORef fakeRef >>= traverse_ \fake ->
+          void $ timeout 5_000_000 $ untilTrue do
+            entered <- readIORef fake.stuckEntered
+            started <- readIORef fake.partNumbersStarted
+            pure (entered && 2 `elem` started)
+      bothUploading _ = pure ()
+  (fake, host) <- newFakeHost (responses oneRowPages) {uploadDelay = 60_000_000, stuckPart = Just 1, beforeRequest = bothUploading} limits
+  writeIORef fakeRef (Just fake)
   outcome <- timeout 10_000_000 (runExport host (request Csv))
   outcome @?= Just (Left rowLimitOfTwo)
-  eventually "part 2 is cancelled without waiting for part 1" ((> 0) <$> readIORef fake.partsCancelled)
+  eventually "part 2 is cancelled without waiting for part 1" ((2 `elem`) <$> readIORef fake.partsCancelled)
   eventuallyWarned fake (== stoppedWaiting)
   eventually "the upload is aborted once part 1 stops" ((== 1) <$> readIORef fake.uploadsAborted)
 
@@ -508,3 +557,60 @@ testZeroTimeout = do
   (fake, host) <- newFakeHost (responses threePages) limitsFor {timeoutSeconds = Just 0}
   runExport host (request Csv) >>= (@?= Left (Fatal "The export's timeout must be positive; it is 0 seconds"))
   readIORef fake.requests >>= (@?= [])
+
+testEmptyOrder :: IO ()
+testEmptyOrder =
+  fatalBeforeAnyRequest
+    (Text.replace "order_by: $orderBy" "order_by: []" paymentsQuery)
+    "The query's root field orders by nothing: its order_by must name at least one field"
+
+testEmptyOrderVariable :: IO ()
+testEmptyOrderVariable =
+  for_ [Just (Aeson.toJSON ([] :: [Aeson.Value])), Just Aeson.Null, Nothing] \orderBy -> do
+    (fake, host) <- newFakeHost (responses threePages) limitsFor
+    runExport host (requestOrderedBy orderBy paymentsQuery Csv)
+      >>= (@?= Left (Fatal "The query's root field orders by nothing: its order_by must name at least one field"))
+    readIORef fake.requests >>= (@?= [])
+
+testNoPaginationCondition :: IO ()
+testNoPaginationCondition =
+  fatalBeforeAnyRequest
+    (Text.replace "where: $paginationCondition, " "" paymentsQuery)
+    "The query's root field must use $paginationCondition in its arguments, so each page starts after the one before"
+
+testNestedPaginationCondition :: IO ()
+testNestedPaginationCondition = do
+  let nested = Text.replace "where: $paginationCondition" "where: {_and: [$paginationCondition, {note: {_neq: \"x\"}}]}" paymentsQuery
+  (fake, host) <- newFakeHost (responses threePages) limitsFor
+  outcome <- runExport host (requestFor nested Csv)
+  either (assertFailure . show) (const (pure ())) outcome
+  objects <- readIORef fake.objects
+  Map.lookup "exports/payments.csv" objects @?= Just expectedCsv
+
+testHttpExceptionLogged :: IO ()
+testHttpExceptionLogged = do
+  let storeRequest = (Http.parseRequest_ "https://store.example/upload?token=abc") {Http.requestHeaders = [("x-hasura-admin-secret", "hunter2")]}
+      failure = toException (Http.HttpExceptionRequest storeRequest (Http.ConnectionFailure (toException (stringException "connection reset"))))
+  (fake, host) <- newFakeHost (responses threePages) {uploadException = Just failure} limitsFor
+  outcome <- runExport host (request Csv)
+  outcome @?= Left temporaryFailure
+  eventuallyWarned fake ("Export failed: HTTP request to store.example/upload failed: connection failure" `Text.isPrefixOf`)
+  warnings <- readIORef fake.warnings
+  assertBool ("no secret in the log: " <> show warnings) (not (any (\w -> "hunter2" `Text.isInfixOf` w || "token=abc" `Text.isInfixOf` w) warnings))
+
+testLinkSignedAfterCompletion :: IO ()
+testLinkSignedAfterCompletion = do
+  (fake, host) <- newFakeHost (responses threePages) limitsFor
+  _ <- runExport host (request Csv)
+  readIORef fake.storeCalls >>= (@?= ["presign", "complete", "presign"])
+
+testFirstLinkFallback :: IO ()
+testFirstLinkFallback = do
+  (fake, host) <- newFakeHost (responses threePages) {presignFailsAfterCompletion = True} limitsFor
+  outcome <- runExport host (request Csv)
+  fmap (fmap (.downloadLink)) (exportedFile <$> outcome) @?= Right (Just "https://files.example/exports/payments.csv")
+  eventuallyWarned fake ("Could not sign the link again" `Text.isPrefixOf`)
+  where
+    exportedFile = \case
+      Exported file -> Just file
+      NothingToExport -> Nothing

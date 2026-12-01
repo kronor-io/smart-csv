@@ -119,6 +119,7 @@ test-suite smart-csv-test
     , base
     , bytestring
     , containers
+    , http-client
     , smart-csv
     , morpheus-graphql-core
     , rio                      >=0.1.12.0

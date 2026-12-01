@@ -51,7 +51,9 @@ import Data.Morpheus.Core (parseRequest)
 import Data.Morpheus.Internal.Ext (Result (..))
 import Data.Morpheus.Types.IO (GQLRequest (..))
 import Data.Morpheus.Internal.Utils qualified as Morpheus
-import Data.Morpheus.Types.Internal.AST (Argument (..), ExecutableDocument (..), Operation (..), OperationType (..), RAW, Ref (..), Selection (..), Value (..), unpackName)
+import Data.Aeson.Key qualified as Aeson.Key
+import Data.Aeson.KeyMap qualified as Aeson.KeyMap
+import Data.Morpheus.Types.Internal.AST (Argument (..), ExecutableDocument (..), FieldName, ObjectEntry (..), Operation (..), OperationType (..), RAW, Ref (..), Selection (..), Value (..), unpackName)
 import Data.Sequence (Seq (..))
 import Data.Sequence qualified as Seq
 import Data.Text qualified as Text
@@ -98,7 +100,9 @@ data ExportHost m = ExportHost
     limits :: Limits,
     -- | For the host's log, never the export's user: something that does not
     -- stop the export, the details of an exception from the host's callbacks,
-    -- or an upload that could not be aborted.
+    -- or an upload that could not be aborted.  Called from a thread of its own;
+    -- it must return promptly (queue the message if the log can be slow), since
+    -- a call that never returns keeps its thread.
     logWarning :: Text -> m ()
   }
 
@@ -303,11 +307,29 @@ runExport host request = do
           Nothing -> do
             -- The host's exception can carry request headers or internal
             -- details: they go to the host's log, not to the export's user.
-            warn host ("Export failed: " <> Text.pack (displayException exception))
+            warn host ("Export failed: " <> safeDiagnostic exception)
             pure (Retryable temporaryFailureMessage)
 
 temporaryFailureMessage :: Text
 temporaryFailureMessage = "The export failed because of a temporary error, such as a lost connection. It may succeed if it runs again."
+
+-- | An exception, described for the host's log.  An HTTP exception's text holds
+-- its request with every header but @Authorization@ (an admin secret, say), and
+-- a response's headers and body: only the URL without its query and what went
+-- wrong are kept.  Other exceptions are the host's own, and are logged as they
+-- are: keep secrets out of their messages.
+safeDiagnostic :: SomeException -> Text
+safeDiagnostic exception = case fromException exception of
+  Just (Http.HttpExceptionRequest request content) ->
+    "HTTP request to "
+      <> decodeUtf8Lenient (Http.host request <> Http.path request)
+      <> " failed: "
+      <> case content of
+        Http.StatusCodeException response _ -> "status " <> tshow (Http.Types.statusCode (Http.responseStatus response))
+        Http.ConnectionFailure cause -> "connection failure: " <> Text.pack (displayException cause)
+        other -> Text.takeWhile (/= ' ') (tshow other)
+  Just (Http.InvalidUrlException _ reason) -> "invalid URL: " <> Text.pack reason
+  Nothing -> Text.pack (displayException exception)
 
 -- | Cancel the parts still uploading and abort the upload, and wait for that at
 -- most 'cleanupSeconds'.
@@ -316,6 +338,8 @@ temporaryFailureMessage = "The export failed because of a temporary error, such 
 -- can't hold up the others.  The abort follows once they have all stopped, so
 -- that no part lands after it.  If the wait runs out, the cleanup goes on in the
 -- background, abort included: only the export's result stops waiting for it.
+-- The abort itself gets 'cleanupSeconds' too, so a store that never answers
+-- doesn't keep the cleanup's thread forever.
 cleanUp :: (MonadUnliftIO m) => ExportHost m -> IORef (Maybe (UploadId, Text)) -> IORef (Seq PendingPart) -> m ()
 cleanUp host uploadRef pendingRef = do
   pending <- readIORef pendingRef
@@ -323,17 +347,21 @@ cleanUp host uploadRef pendingRef = do
   worker <- asyncWithUnmask \unmask -> unmask do
     traverse_ waitCatch cancellations
     readIORef uploadRef >>= traverse_ \(uploadId, objectKey) ->
-      tryAny (host.objectStore.abortUpload uploadId objectKey) >>= either
-        (\exception -> warn host ("Could not abort the upload: " <> Text.pack (displayException exception)))
-        pure
-  timer <- async (threadDelay (max 0 host.limits.cleanupSeconds * 1_000_000))
+      timeout (seconds * 1_000_000) (tryAny (host.objectStore.abortUpload uploadId objectKey)) >>= \case
+        Just (Right ()) -> pure ()
+        Just (Left exception) -> warn host ("Could not abort the upload: " <> safeDiagnostic exception)
+        Nothing -> warn host ("Gave up aborting the upload: it took more than " <> tshow seconds <> " seconds")
+  timer <- async (threadDelay (seconds * 1_000_000))
   finished <- uninterruptibleMask_ (atomically ((True <$ waitCatchSTM worker) <|> (False <$ waitSTM timer)))
   cancel timer
   unless finished
-    $ warn host ("Stopped waiting for the upload to be aborted after " <> tshow host.limits.cleanupSeconds <> " seconds; it goes on in the background")
+    $ warn host ("Stopped waiting for the upload to be aborted after " <> tshow seconds <> " seconds; it goes on in the background")
+  where
+    seconds = max 0 host.limits.cleanupSeconds
 
 -- | Log a warning from a thread of its own, so a logger that fails or hangs
--- never fails or holds up the export.
+-- never fails or holds up the export.  A logger that never returns keeps its
+-- thread: 'logWarning' must return promptly.
 warn :: (MonadUnliftIO m) => ExportHost m -> Text -> m ()
 warn host message = void (async (void (tryAny (host.logWarning message))))
 
@@ -453,13 +481,21 @@ export host request uploadRef pendingRef uploadedRef = do
           Just (uploadId, _) -> do
             uploaded <- readIORef uploadedRef
             parts <- maybe (failWith (Fatal "No parts were uploaded")) pure (nonEmpty (reverse uploaded))
-            -- The link is signed before the upload completes: if signing fails,
-            -- the upload is aborted and a retry starts over, rather than
+            -- The link is first signed before the upload completes: if signing
+            -- fails, the upload is aborted and a retry starts over, rather than
             -- uploading again a file that is already there.
-            (downloadLink, linkExpiresAt) <- host.objectStore.presignDownload objectKey
+            firstLink <- host.objectStore.presignDownload objectKey
             mask_ do
               host.objectStore.completeUpload uploadId objectKey parts
               writeIORef uploadRef Nothing
+            -- Signed again, so a slow completion doesn't eat into the link's
+            -- lifetime; the first link stands in if this fails.
+            (downloadLink, linkExpiresAt) <-
+              tryAny (host.objectStore.presignDownload objectKey) >>= \case
+                Right signed -> pure signed
+                Left exception -> do
+                  warn host ("Could not sign the link again after the upload completed, so the first one is returned: " <> safeDiagnostic exception)
+                  pure firstLink
             pure (Exported ExportedFile {objectKey, downloadLink, linkExpiresAt, rowCount})
 
   go 1 0 (partWith (PartSoFar [] 0) writer.opening) Nothing
@@ -493,8 +529,14 @@ rootFieldOf genericQuery =
               limitIsRowLimit = case Morpheus.lookup "limit" arguments of
                 Just Argument {argumentValue = VariableValue Ref {refName = "rowLimit"}} -> True
                 _ -> False
-          unless (Morpheus.member "order_by" arguments)
-            $ Left "The query's root field must have an order_by argument, so its rows come in the order of the pagination key"
+          case Morpheus.lookup "order_by" arguments of
+            Nothing -> Left "The query's root field must have an order_by argument, so its rows come in the order of the pagination key"
+            Just Argument {argumentValue}
+              | orderIsEmpty genericQuery argumentValue ->
+                  Left "The query's root field orders by nothing: its order_by must name at least one field"
+              | otherwise -> Right ()
+          unless (any (usesVariable "paginationCondition" . (.argumentValue)) (toList arguments))
+            $ Left "The query's root field must use $paginationCondition in its arguments, so each page starts after the one before"
           unless limitIsRowLimit
             $ Left "The query's root field must have limit: $rowLimit, so the engine sets each page's size"
           when (Morpheus.member "offset" arguments)
@@ -504,6 +546,39 @@ rootFieldOf genericQuery =
           let name = unpackName selection.selectionName
           Right RootField {selection, name, responseKey = maybe name unpackName selection.selectionAlias}
         _ : _ -> Left "The query's root must be a field, not a fragment"
+
+-- | An order that sorts by nothing: an empty or null value in the query, or a
+-- variable whose value is empty, null or missing.
+orderIsEmpty :: GenericQuery -> Value RAW -> Bool
+orderIsEmpty genericQuery = \case
+  VariableValue Ref {refName} -> maybe True emptyJson (variableValue genericQuery refName)
+  List values -> null values
+  Object entries -> null entries
+  Null -> True
+  _ -> False
+  where
+    emptyJson = \case
+      Aeson.Null -> True
+      Aeson.Array values -> null values
+      Aeson.Object fields -> null fields
+      _ -> False
+
+-- | A variable's value as the request sends it: 'GenericQuery.orderBy' becomes
+-- @$orderBy@.
+variableValue :: GenericQuery -> FieldName -> Maybe Aeson.Value
+variableValue genericQuery name = case (unpackName name, genericQuery.orderBy) of
+  ("orderBy", Just orderBy) -> Just orderBy
+  (key, _) -> case genericQuery.variables of
+    Aeson.Object variables -> Aeson.KeyMap.lookup (Aeson.Key.fromText key) variables
+    _ -> Nothing
+
+-- | Whether a value uses this variable, anywhere inside it.
+usesVariable :: FieldName -> Value RAW -> Bool
+usesVariable name = \case
+  VariableValue Ref {refName} -> refName == name
+  Object entries -> any (usesVariable name . (.entryValue)) (toList entries)
+  List values -> any (usesVariable name) values
+  _ -> False
 
 fileWriter :: Limits -> ExportFormat -> CsvFormat -> ColumnConfig -> Text -> Vector Text -> Vector ColumnKey -> Int -> IO FileWriter
 fileWriter limits exportFormat csvFormat columnConfig root headers columnKeys columnCount =
@@ -563,7 +638,7 @@ markNumericColumns :: (MonadUnliftIO m) => ExportHost m -> ColumnConfig -> Selec
 markNumericColumns host columnConfig rootSelection = do
   response <- tryAny (postGraphql host.graphql Schema.introspectionRequestBody readWholeBody)
   let schema = case response of
-        Left exception -> Left (displayException exception)
+        Left exception -> Left (Text.unpack (safeDiagnostic exception))
         Right (Left status) -> Left ("HTTP status " <> show status)
         Right (Right body) -> Aeson.eitherDecodeStrict body >>= Schema.parseIntrospectionResponse
   case schema of
