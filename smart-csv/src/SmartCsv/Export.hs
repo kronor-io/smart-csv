@@ -50,14 +50,14 @@ import Data.List.NonEmpty (nonEmpty)
 import Data.Morpheus.Core (parseRequest)
 import Data.Morpheus.Internal.Ext (Result (..))
 import Data.Morpheus.Types.IO (GQLRequest (..))
-import Data.Morpheus.Types.Internal.AST (ExecutableDocument (..), Operation (..), RAW, Selection (..), unpackName)
+import Data.Morpheus.Internal.Utils (IsMap (member))
+import Data.Morpheus.Types.Internal.AST (ExecutableDocument (..), Operation (..), OperationType (..), RAW, Selection (..), unpackName)
 import Data.Sequence (Seq (..))
 import Data.Sequence qualified as Seq
 import Data.Text qualified as Text
 import Network.HTTP.Client qualified as Http
 import Network.HTTP.Types qualified as Http.Types
 import RIO
-import RIO.List (headMaybe)
 import RIO.Time (UTCTime)
 import RIO.Vector qualified as Vector
 import SmartCsv.ColumnConfig (ColumnConfig, ColumnKey, OutputColumn (..))
@@ -93,7 +93,9 @@ data ExportHost m = ExportHost
     objectStore :: ObjectStore m,
     progressStore :: ProgressStore m,
     limits :: Limits,
-    -- | Something worth knowing that does not stop the export.
+    -- | For the host's log, never the export's user: something that does not
+    -- stop the export, the details of an exception from the host's callbacks,
+    -- or an upload that could not be aborted.
     logWarning :: Text -> m ()
   }
 
@@ -121,7 +123,9 @@ data ObjectStore m = ObjectStore
     completeUpload :: UploadId -> Text -> NonEmpty (Int, ETag) -> m (),
     -- | Called, best effort, when an export fails after its upload started.
     abortUpload :: UploadId -> Text -> m (),
-    -- | A link to download the finished file, and when the link expires.
+    -- | A link to download the file, and when the link expires.  Called just
+    -- before 'completeUpload', so it must not need the object to exist yet (an
+    -- S3 presigned URL doesn't).
     presignDownload :: Text -> m (Text, UTCTime)
   }
 
@@ -145,7 +149,7 @@ data Progress = Progress
   deriving stock (Eq, Show)
 
 data Limits = Limits
-  { -- | Rows asked for per GraphQL request.
+  { -- | Rows asked for per GraphQL request; must be positive.
     pageSize :: Int,
     -- | More rows than this fails the export.  An Excel file also stops at the
     -- most rows a sheet holds.
@@ -157,8 +161,14 @@ data Limits = Limits
     responseChunkBytes :: Int64,
     -- | The size an upload part grows to before it is sent.  S3 needs 5 MiB.
     partBytes :: Int64,
+    -- | The most parts the object store takes for one file (S3: 10,000).  A file
+    -- that needs more fails before the extra part is sent.
+    maxParts :: Int,
     -- | Parts uploaded at the same time, while the next pages are fetched.
     uploadConcurrency :: Int,
+    -- | How long a failed export waits, in seconds, for its upload to be
+    -- aborted before it returns its error anyway.
+    cleanupSeconds :: Int,
     -- | zlib level for Excel files.
     xlsxCompressionLevel :: Int
   }
@@ -173,7 +183,9 @@ defaultLimits pageSize maxRows timeoutSeconds =
       timeoutSeconds,
       responseChunkBytes = 5_242_880,
       partBytes = 5_242_880,
+      maxParts = 10_000,
       uploadConcurrency = 3,
+      cleanupSeconds = 30,
       -- zlib's default: about 10 ms per 1000 rows, on the fetch path.
       xlsxCompressionLevel = 6
     }
@@ -194,7 +206,9 @@ data ExportedFile = ExportedFile
 
 -- | Why an export stopped.  A retryable error may go away if the export runs
 -- again (a network error, an error from the GraphQL server); a fatal one won't
--- (an invalid query, too many rows).  The message is meant for the export's user.
+-- (an invalid query, too many rows).  The message is meant for the export's user:
+-- an exception from the host's own callbacks becomes a general retryable message,
+-- and its details go to 'logWarning'.
 data ExportError
   = Retryable Text
   | Fatal Text
@@ -239,7 +253,24 @@ data PendingPart = PendingPart
     upload :: Async ETag
   }
 
+-- | The part being filled: its pieces, newest first, and their total size, so
+-- adding a page costs the same however full the part already is.
+data PartSoFar = PartSoFar
+  { pieces :: [LByteString],
+    size :: Int64
+  }
+
+partWith :: PartSoFar -> LByteString -> PartSoFar
+partWith part bytes = PartSoFar {pieces = bytes : part.pieces, size = part.size + LByteString.length bytes}
+
+partBytesOf :: PartSoFar -> LByteString
+partBytesOf part = mconcat (reverse part.pieces)
+
 -- | Run one export to the end.
+--
+-- Whatever stops it, an error or the caller cancelling it, the parts still
+-- uploading are cancelled and the upload is aborted, waiting at most
+-- 'cleanupSeconds'.  A cancellation is then rethrown.
 runExport :: forall m. (MonadUnliftIO m) => ExportHost m -> ExportRequest -> m (Either ExportError ExportOutcome)
 runExport host request = do
   uploadRef <- newIORef Nothing
@@ -251,18 +282,47 @@ runExport host request = do
           timeout (seconds * 1_000_000) action
             >>= maybe (failWith (Fatal ("CSV generation exceeded timeout: maximum is " <> tshow seconds <> " seconds"))) pure
         _ -> action
-      cleanUp = do
-        readIORef pendingRef >>= traverse_ (cancel . (.upload))
-        readIORef uploadRef >>= traverse_ \(uploadId, objectKey) ->
-          void (tryAny (host.objectStore.abortUpload uploadId objectKey))
-  result <- tryAny (withTimeout (export host request uploadRef pendingRef uploadedRef))
-  case result of
-    Right outcome -> pure (Right outcome)
-    Left exception -> do
-      cleanUp
-      pure $ Left case fromException exception of
-        Just (ExportFailed exportError) -> exportError
-        Nothing -> Retryable (Text.pack (displayException exception))
+  -- Masked from here, so that between the attempt and its cleanup nothing can
+  -- interrupt: the export only runs unmasked inside 'restore'.
+  mask \restore ->
+    trySyncOrAsync @_ @SomeException (restore (withTimeout (export host request uploadRef pendingRef uploadedRef))) >>= \case
+      Right outcome -> pure (Right outcome)
+      Left exception -> do
+        cleanUp host uploadRef pendingRef
+        when (isAsyncException exception) (throwIO exception)
+        Left <$> case fromException exception of
+          Just (ExportFailed exportError) -> pure exportError
+          Nothing -> do
+            -- The host's exception can carry request headers or internal
+            -- details: they go to the host's log, not to the export's user.
+            warn host ("Export failed: " <> Text.pack (displayException exception))
+            pure (Retryable temporaryFailureMessage)
+
+temporaryFailureMessage :: Text
+temporaryFailureMessage = "The export failed because of a temporary error, such as a lost connection. It may succeed if it runs again."
+
+-- | Cancel the parts still uploading and abort the upload, in a thread of their
+-- own, and wait for them at most 'cleanupSeconds'.
+cleanUp :: (MonadUnliftIO m) => ExportHost m -> IORef (Maybe (UploadId, Text)) -> IORef (Seq PendingPart) -> m ()
+cleanUp host uploadRef pendingRef = do
+  worker <- asyncWithUnmask \unmask -> unmask do
+    readIORef pendingRef >>= traverse_ (cancel . (.upload))
+    readIORef uploadRef >>= traverse_ \(uploadId, objectKey) ->
+      host.objectStore.abortUpload uploadId objectKey
+  timer <- async (threadDelay (max 0 host.limits.cleanupSeconds * 1_000_000))
+  finished <- uninterruptibleMask_ (atomically ((Just <$> waitCatchSTM worker) <|> (Nothing <$ waitSTM timer)))
+  cancel timer
+  case finished of
+    Just (Right ()) -> pure ()
+    Just (Left exception) -> warn host ("Could not abort the upload: " <> Text.pack (displayException exception))
+    Nothing -> do
+      -- Left to finish on its own, without holding up the export's result.
+      void (async (cancel worker))
+      warn host ("Gave up aborting the upload after " <> tshow host.limits.cleanupSeconds <> " seconds")
+
+-- | Log a warning, never failing because of it.
+warn :: (MonadUnliftIO m) => ExportHost m -> Text -> m ()
+warn host message = void (tryAny (host.logWarning message))
 
 export ::
   forall m.
@@ -275,10 +335,13 @@ export ::
   IORef [(Int, ETag)] ->
   m ExportOutcome
 export host request uploadRef pendingRef uploadedRef = do
-  rootSelection <- either (failWith . Fatal) pure (rootSelectionOf request.query)
+  -- First, so that an attempt failing at any step reports its own progress.
+  host.progressStore.resetProgress
   let limits = host.limits
-      root = unpackName rootSelection.selectionName
-      objectKey = request.objectKeyPrefix <> root <> "." <> ExportFormat.exportFormatExtension request.exportFormat
+  when (limits.pageSize <= 0)
+    $ failWith (Fatal ("The export's page size must be positive; it is " <> tshow limits.pageSize))
+  RootField {selection = rootSelection, name = root, responseKey} <- either (failWith . Fatal) pure (rootFieldOf request.query)
+  let objectKey = request.objectKeyPrefix <> root <> "." <> ExportFormat.exportFormatExtension request.exportFormat
       contentType = ExportFormat.exportFormatContentType request.exportFormat
       -- Cells are keyed by column, not header: two columns can share a header.
       fileColumns = Pagination.inferColumns request.columnConfig rootSelection
@@ -290,31 +353,37 @@ export host request uploadRef pendingRef uploadedRef = do
       then markNumericColumns host request.columnConfig rootSelection
       else pure request.columnConfig
   writer <- liftIO (fileWriter limits request.exportFormat request.csvFormat columnConfig root headers columnKeys (length fileColumns))
-  host.progressStore.resetProgress
 
   let fetchPage :: Maybe PaginationCursor -> m (Maybe FilePage)
       fetchPage mCursor = do
-        page <- fetchResponsePage host.graphql limits root writer.encodeRow paginationFields request.query mCursor
+        page <- fetchResponsePage host.graphql limits responseKey writer.encodeRow paginationFields request.query mCursor
         for page.lastRawRow \lastRow -> do
           cursor <- either (failWithAction . ErrorHandling.classifyCursorError) pure (Pagination.extractCursorValue rootSelection paginationFields lastRow)
+          -- A query that ignores the cursor returns the same page forever.
+          when (Just cursor == mCursor)
+            $ failWith (Fatal "The query returned a page ending on the same row as the page before: it must filter on $paginationCondition and order its rows by the pagination key")
           bytes <- liftIO (writer.writePage page.encodedRows)
           pure FilePage {bytes, rowCount = page.rowCount, cursor}
 
       -- Upload a part in the background; with too many in flight, wait for the
-      -- oldest first and record it.
+      -- oldest first and record it.  Each resource is recorded, masked, as soon
+      -- as it exists, so the cleanup always knows about it.
       sendPart :: Int -> Int -> PaginationCursor -> LByteString -> m ()
       sendPart partNumber rowsThroughPart cursor bytes = do
+        when (partNumber > limits.maxParts)
+          $ failWith (Fatal ("The file needs more than " <> tshow limits.maxParts <> " parts, the most the object store takes: the part size (" <> tshow limits.partBytes <> " bytes) must be larger"))
         uploadId <-
           readIORef uploadRef >>= \case
             Just (uploadId, _) -> pure uploadId
-            Nothing -> do
+            Nothing -> mask_ do
               uploadId <- host.objectStore.startUpload objectKey contentType
               writeIORef uploadRef (Just (uploadId, objectKey))
               pure uploadId
         inFlight <- readIORef pendingRef
         when (Seq.length inFlight >= max 1 limits.uploadConcurrency) (void finishOldest)
-        upload <- async (host.objectStore.uploadPart uploadId objectKey partNumber bytes)
-        modifyIORef' pendingRef (Seq.|> PendingPart {partNumber, rowsThroughPart, cursor, upload})
+        mask_ do
+          upload <- asyncWithUnmask \unmask -> unmask (host.objectStore.uploadPart uploadId objectKey partNumber bytes)
+          modifyIORef' pendingRef (Seq.|> PendingPart {partNumber, rowsThroughPart, cursor, upload})
 
       -- Wait for the oldest part in flight; False when none is left.
       finishOldest :: m Bool
@@ -339,26 +408,26 @@ export host request uploadRef pendingRef uploadedRef = do
 
       -- Pages go into the current part until it is big enough to send.  The
       -- first part opens with the file's opening bytes (the CSV header).
-      go :: Int -> Int -> LByteString -> Maybe PaginationCursor -> m ExportOutcome
+      go :: Int -> Int -> PartSoFar -> Maybe PaginationCursor -> m ExportOutcome
       go partNumber rowsSoFar partSoFar mCursor =
         fetchPage mCursor >>= \case
           Nothing -> case mCursor of
             Nothing -> pure NothingToExport
             Just cursor -> do
               closing <- liftIO writer.closing
-              let lastPart = partSoFar <> closing
-              unless (LByteString.null lastPart) (sendPart partNumber rowsSoFar cursor lastPart)
+              let lastPart = partWith partSoFar closing
+              unless (lastPart.size == 0) (sendPart partNumber rowsSoFar cursor (partBytesOf lastPart))
               finishAll
               complete rowsSoFar
           Just page -> do
             let rows = rowsSoFar + page.rowCount
-                part = partSoFar <> page.bytes
+                part = partWith partSoFar page.bytes
             when (rows > writer.rowLimit)
               $ failWith (Fatal ("CSV generation exceeded row limit: processed " <> tshow rows <> " rows, maximum is " <> tshow writer.rowLimit))
-            if LByteString.length part >= limits.partBytes
+            if part.size >= limits.partBytes
               then do
-                sendPart partNumber rows page.cursor part
-                go (partNumber + 1) rows mempty (Just page.cursor)
+                sendPart partNumber rows page.cursor (partBytesOf part)
+                go (partNumber + 1) rows (PartSoFar [] 0) (Just page.cursor)
               else go partNumber rows part (Just page.cursor)
 
       complete :: Int -> m ExportOutcome
@@ -368,21 +437,45 @@ export host request uploadRef pendingRef uploadedRef = do
           Just (uploadId, _) -> do
             uploaded <- readIORef uploadedRef
             parts <- maybe (failWith (Fatal "No parts were uploaded")) pure (nonEmpty (reverse uploaded))
-            host.objectStore.completeUpload uploadId objectKey parts
-            writeIORef uploadRef Nothing
+            -- The link is signed before the upload completes: if signing fails,
+            -- the upload is aborted and a retry starts over, rather than
+            -- uploading again a file that is already there.
             (downloadLink, linkExpiresAt) <- host.objectStore.presignDownload objectKey
+            mask_ do
+              host.objectStore.completeUpload uploadId objectKey parts
+              writeIORef uploadRef Nothing
             pure (Exported ExportedFile {objectKey, downloadLink, linkExpiresAt, rowCount})
 
-  go 1 0 writer.opening Nothing
+  go 1 0 (partWith (PartSoFar [] 0) writer.opening) Nothing
+
+-- | The query's root field.
+data RootField = RootField
+  { selection :: Selection RAW,
+    -- | The field's own name: the file's name, and its columns' prefix.
+    name :: Text,
+    -- | Where its rows are in the response: its alias, if it has one.
+    responseKey :: Text
+  }
 
 -- | The query's first root field: its name is the file's name, and its
--- selection gives the file's columns.
-rootSelectionOf :: GenericQuery -> Either Text (Selection RAW)
-rootSelectionOf genericQuery =
+-- selection gives the file's columns.  Only what can be paged safely passes: a
+-- query, not a mutation, whose root is a field ordered with @order_by@.
+rootFieldOf :: GenericQuery -> Either Text RootField
+rootFieldOf genericQuery =
   case parseRequest GQLRequest {query = genericQuery.query, operationName = Nothing, variables = Nothing} of
-    Success executableDocument _ ->
-      maybe (Left "SelectionSet is empty, could not infer root query") Right (headMaybe (toList executableDocument.operation.operationSelection))
     Failure errors -> Left ("The query is not valid GraphQL: " <> decodeUtf8Lenient (toStrictBytes (Aeson.encode errors)))
+    Success executableDocument _ -> do
+      let operation = executableDocument.operation
+      unless (operation.operationType == OPERATION_QUERY)
+        $ Left "Only a query can be exported: a mutation or a subscription would run again for every page"
+      case toList operation.operationSelection of
+        [] -> Left "SelectionSet is empty, could not infer root query"
+        selection@Selection {} : _ -> do
+          unless ("order_by" `member` selection.selectionArguments)
+            $ Left "The query's root field must have an order_by argument, so its rows come in the order of the pagination key"
+          let name = unpackName selection.selectionName
+          Right RootField {selection, name, responseKey = maybe name unpackName selection.selectionAlias}
+        _ : _ -> Left "The query's root must be a field, not a fragment"
 
 fileWriter :: Limits -> ExportFormat -> CsvFormat -> ColumnConfig -> Text -> Vector Text -> Vector ColumnKey -> Int -> IO FileWriter
 fileWriter limits exportFormat csvFormat columnConfig root headers columnKeys columnCount =

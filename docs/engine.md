@@ -8,10 +8,10 @@ service it runs in. That service, the host, gives it an `ExportHost`:
 | Field | What the host supplies |
 |-------|------------------------|
 | `graphql` | A `GraphqlClient` that posts a request body with the host's credentials. `httpGraphqlClient manager url headers` builds one over HTTP; put the `Authorization` header (and a request id) in `headers`. |
-| `objectStore` | An `ObjectStore`: start, upload, complete and abort a multipart upload, and presign a download link. The host decides the bucket, the credentials (for example a separate user for presigning) and how long a link lasts. |
+| `objectStore` | An `ObjectStore`: start, upload, complete and abort a multipart upload, and presign a download link. The host decides the bucket, the credentials (for example a separate user for presigning) and how long a link lasts. The link is signed just before the upload completes, so signing must not need the object to exist (an S3 presigned URL doesn't). |
 | `progressStore` | A `ProgressStore`: `resetProgress` at the start of every attempt, then `recordProgress` after each uploaded part, in order. |
-| `limits` | `Limits`: page size, row limit, timeout, part size, upload concurrency. `defaultLimits pageSize maxRows timeoutSeconds` fills in the rest. |
-| `logWarning` | Where to log something that does not stop the export (the schema could not be read). |
+| `limits` | `Limits`: page size (positive), row limit, timeout, part size, the most parts a file may have (10,000 for S3), upload concurrency, and how long to wait for an abort. `defaultLimits pageSize maxRows timeoutSeconds` fills in the rest. |
+| `logWarning` | The host's log, never shown to the export's user: something that does not stop the export (the schema could not be read), the details of an exception from the host's own callbacks, an upload that could not be aborted. |
 
 The `ExportRequest` says what to export: the query (`GenericQuery`), the column
 config, whether to read the schema for numeric columns, the format (`Csv` or
@@ -19,19 +19,48 @@ config, whether to read the schema for numeric columns, the format (`Csv` or
 object key's prefix. The file is named after the query's root field:
 `<prefix>payments.csv`.
 
+## What the query must be
+
+The engine pages through the query, so it checks before the first request that
+paging it is safe, and fails with `Fatal` otherwise:
+
+- It is a query: a mutation would run again for every page and every retry.
+- Its first root selection is a field, not a fragment. The field may have an
+  alias (`p: payments(...)`): the rows are read from the alias, and the file
+  and its columns keep the field's name.
+- That field has an `order_by` argument, and the order matches the pagination
+  key: the next page asks for the rows after the last row's key, in that order.
+  The engine can't check the last part: the order needs a unique tie-breaker,
+  or rows that share a key across a page boundary are skipped. That is the
+  host's to supply, in the query or in `GenericQuery.orderBy`.
+
+While paging, a page that ends on the same cursor as the one before is `Fatal`:
+the query ignores `$paginationCondition`, and would return the same rows forever.
+
 ## What comes back
 
 - `Right (Exported file)`: the object key, the download link and its expiry, and
   the number of rows.
 - `Right NothingToExport`: the query returned no rows. No upload was started.
-- `Left (Retryable message)`: the export may succeed if it runs again: a network
-  error, an exception from the object store, a GraphQL error, HTTP 5xx, 408 or 429.
-- `Left (Fatal message)`: it won't: an invalid query, more rows than the limit,
-  the timeout, an Excel file over 4 GB, HTTP 4xx.
+- `Left (Retryable message)`: the export may succeed if it runs again: a GraphQL
+  error, HTTP 5xx, 408 or 429, or an exception from the host's own callbacks (a
+  network error, the object store).
+- `Left (Fatal message)`: it won't: an invalid query or one that can't be paged
+  (see above), more rows than the limit, a file needing more parts than
+  `maxParts`, the timeout, an Excel file over 4 GB, HTTP 4xx, a page size of zero.
 
-The message is meant for the export's user. The host records the outcome where
-its users see it, and decides whether and when to retry. On an error the engine
-aborts the upload it started (best effort).
+The message is meant for the export's user. An exception from the host's
+callbacks can carry request headers or internal details, so its message is a
+general one, and the details go to `logWarning`. The host records the outcome
+where its users see it, and decides whether and when to retry.
+
+## Cleanup
+
+When an export stops early, on an error or because the host cancelled the thread
+running it, the engine cancels the parts still uploading and aborts the upload
+it started. It waits for that at most `cleanupSeconds` (30 by default), and logs
+an abort that fails or takes longer, then returns its error anyway. A
+cancellation is rethrown once the cleanup is done.
 
 ## Retries start from the first page
 
@@ -62,3 +91,13 @@ differs in what a user can notice only on failure:
   started an upload and then failed with "Upload error: no rows to report".
 - On failure the engine aborts the upload; the runner left it incomplete.
 - A retry starts over with its own parts (see above), so it can succeed.
+- A query the engine can't page safely fails before the first request (see
+  "What the query must be"). The runner ran it: a mutation again for every page,
+  a fragment root as a retryable crash. An aliased root printed no rows.
+- A query whose root has no `order_by` fails; the runner exported it in whatever
+  order the server returned. Check that a host's queries have one before it
+  moves to the engine.
+- A failure in the host's callbacks shows the user a general message; the
+  runner showed the exception.
+- A file that would need more than `maxParts` parts fails at once; the runner
+  sent the part and S3 rejected it.
