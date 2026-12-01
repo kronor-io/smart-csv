@@ -7,17 +7,20 @@ service it runs in. That service, the host, gives it an `ExportHost`:
 
 | Field | What the host supplies |
 |-------|------------------------|
-| `graphql` | A `GraphqlClient` that posts a request body with the host's credentials. `httpGraphqlClient manager url headers` builds one over HTTP; put the `Authorization` header (and a request id) in `headers`. |
-| `objectStore` | An `ObjectStore`: start, upload, complete and abort a multipart upload, and presign a download link. The host decides the bucket, the credentials (for example a separate user for presigning) and how long a link lasts. The link is signed just before the upload completes, so signing must not need the object to exist (an S3 presigned URL doesn't). |
+| `graphql` | A `GraphqlClient` that posts a request body with the host's credentials. `httpGraphqlClient manager url headers` builds one over HTTP; put the `Authorization` header (and a request id) in `headers`. It doesn't follow redirects: a 3xx comes back as its status. |
+| `objectStore` | An `ObjectStore`: start, upload, complete and abort a multipart upload, and presign a download link. The host decides the bucket, the credentials (for example a separate user for presigning) and how long a link lasts. The link is signed just before the upload completes, so signing must not need the object to exist (an S3 presigned URL doesn't). The bucket needs a rule that expires incomplete multipart uploads (see Cleanup). |
 | `progressStore` | A `ProgressStore`: `resetProgress` at the start of every attempt, then `recordProgress` after each uploaded part, in order. |
-| `limits` | `Limits`: page size (positive), row limit, timeout, part size, the most parts a file may have (10,000 for S3), upload concurrency, and how long to wait for an abort. `defaultLimits pageSize maxRows timeoutSeconds` fills in the rest. |
-| `logWarning` | The host's log, never shown to the export's user: something that does not stop the export (the schema could not be read), the details of an exception from the host's own callbacks, an upload that could not be aborted. |
+| `limits` | `Limits`: page size (positive), row limit, timeout (positive, or `Nothing` for none), part size, the most parts a file may have (10,000 for S3), upload concurrency, and how long to wait for an abort. `defaultLimits pageSize maxRows timeoutSeconds` fills in the rest. |
+| `logWarning` | The host's log, never shown to the export's user, called from a thread of its own so it can't fail or hold up an export: something that does not stop the export (the schema could not be read), the details of an exception from the host's own callbacks, an upload that could not be aborted. |
 
 The `ExportRequest` says what to export: the query (`GenericQuery`), the column
 config, whether to read the schema for numeric columns, the format (`Csv` or
 `Xlsx`), the `CsvFormat` (decimal separator and formula escaping), and the
 object key's prefix. The file is named after the query's root field:
-`<prefix>payments.csv`.
+`<prefix>payments.csv`. The prefix must be unique to the export (the runner uses
+`smartPaymentCsv/<shard>/<csv id>/`): two exports with the same prefix and root
+write the same object, and the second replaces the file behind the first one's
+link.
 
 ## What the query must be
 
@@ -28,6 +31,10 @@ paging it is safe, and fails with `Fatal` otherwise:
 - Its first root selection is a field, not a fragment. The field may have an
   alias (`p: payments(...)`): the rows are read from the alias, and the file
   and its columns keep the field's name.
+- That field sets its page size with `limit: $rowLimit`, and has no `offset`
+  or `distinct_on`: each would apply to every page, skipping rows or exporting
+  a group twice. A total limit of the query's own isn't supported; the host's
+  `maxRows` is the limit.
 - That field has an `order_by` argument, and the order matches the pagination
   key: the next page asks for the rows after the last row's key, in that order.
   The engine can't check the last part: the order needs a unique tie-breaker,
@@ -47,7 +54,7 @@ the query ignores `$paginationCondition`, and would return the same rows forever
   network error, the object store).
 - `Left (Fatal message)`: it won't: an invalid query or one that can't be paged
   (see above), more rows than the limit, a file needing more parts than
-  `maxParts`, the timeout, an Excel file over 4 GB, HTTP 4xx, a page size of zero.
+  `maxParts`, the timeout, an Excel file over 4 GB, HTTP 4xx, a page size or timeout of zero.
 
 The message is meant for the export's user. An exception from the host's
 callbacks can carry request headers or internal details, so its message is a
@@ -57,10 +64,17 @@ where its users see it, and decides whether and when to retry.
 ## Cleanup
 
 When an export stops early, on an error or because the host cancelled the thread
-running it, the engine cancels the parts still uploading and aborts the upload
-it started. It waits for that at most `cleanupSeconds` (30 by default), and logs
-an abort that fails or takes longer, then returns its error anyway. A
-cancellation is rethrown once the cleanup is done.
+running it, the engine cancels every part still uploading, all at once, and
+aborts the upload once they have stopped, so no part lands after the abort. The
+export's result waits for that at most `cleanupSeconds` (30 by default): after
+that the cleanup goes on in the background, abort included, and the engine logs
+that it stopped waiting and returns its error. A cancellation is rethrown once
+the wait is over.
+
+One case no cleanup can cover: if the export is cancelled while `startUpload`
+waits for the store, the store may create an upload the engine never hears
+about. Give the bucket a rule that expires incomplete multipart uploads (an S3
+lifecycle rule with `AbortIncompleteMultipartUpload`).
 
 ## Retries start from the first page
 
@@ -94,9 +108,11 @@ differs in what a user can notice only on failure:
 - A query the engine can't page safely fails before the first request (see
   "What the query must be"). The runner ran it: a mutation again for every page,
   a fragment root as a retryable crash. An aliased root printed no rows.
-- A query whose root has no `order_by` fails; the runner exported it in whatever
-  order the server returned. Check that a host's queries have one before it
-  moves to the engine.
+- A query whose root has no `order_by`, or no `limit: $rowLimit`, fails; the
+  runner exported it in whatever order the server returned, or with the
+  query's own limit ignored after the first page. An `offset` or `distinct_on`
+  on the root fails; the runner applied it to every page. Check a host's
+  queries before it moves to the engine.
 - A failure in the host's callbacks shows the user a general message; the
   runner showed the exception.
 - A file that would need more than `maxParts` parts fails at once; the runner

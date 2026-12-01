@@ -42,7 +42,14 @@ tests =
       testCase "a file needing more parts than the store takes is fatal before the extra part" testPartLimit,
       testCase "a link that can't be signed leaves no completed file" testPresignFailure,
       testCase "an abort that hangs doesn't hold up the result" testStalledAbort,
-      testCase "cancelling an export cancels its uploads and aborts the upload" testCancellation
+      testCase "cancelling an export cancels its uploads and aborts the upload" testCancellation,
+      testCase "a part slow to stop holds up neither the other parts nor the abort" testStuckPart,
+      testCase "a logger that hangs doesn't hold up the result" testHangingLogger,
+      testCase "a logger that throws doesn't fail the export" testThrowingLogger,
+      testCase "an offset on the root is fatal before any request" testOffset,
+      testCase "distinct_on on the root is fatal before any request" testDistinctOn,
+      testCase "a root limit other than $rowLimit is fatal before any request" testOwnLimit,
+      testCase "a timeout of zero is fatal before any request" testZeroTimeout
     ]
 
 -- | What the fake host saw.  Parts are uploaded from several threads, so
@@ -52,6 +59,8 @@ data Fake = Fake
     uploadsStarted :: IORef Int,
     uploadsAborted :: IORef Int,
     partsStarted :: IORef Int,
+    -- | The numbers of the parts that began uploading, in any order.
+    partNumbersStarted :: IORef [Int],
     partsCancelled :: IORef Int,
     parts :: IORef (Map Int LByteString),
     objects :: IORef (Map Text LByteString),
@@ -70,23 +79,39 @@ data Responses = Responses
     failUploads :: Bool,
     failPresign :: Bool,
     -- | 'abortUpload' never returns.
-    abortHangs :: Bool
+    abortHangs :: Bool,
+    -- | This part takes two seconds to upload and ignores cancellation meanwhile.
+    stuckPart :: Maybe Int,
+    loggerHangs :: Bool,
+    loggerFails :: Bool
   }
 
 responses :: [Either Int LByteString] -> Responses
-responses pages = Responses {pages, delay = 0, uploadDelay = 0, failUploads = False, failPresign = False, abortHangs = False}
+responses pages =
+  Responses
+    { pages,
+      delay = 0,
+      uploadDelay = 0,
+      failUploads = False,
+      failPresign = False,
+      abortHangs = False,
+      stuckPart = Nothing,
+      loggerHangs = False,
+      loggerFails = False
+    }
 
 bump :: IORef Int -> IO ()
 bump counter = atomicModifyIORef' counter \n -> (n + 1, ())
 
 newFakeHost :: Responses -> Limits -> IO (Fake, ExportHost IO)
-newFakeHost Responses {pages, delay, uploadDelay, failUploads, failPresign, abortHangs} limits = do
+newFakeHost Responses {pages, delay, uploadDelay, failUploads, failPresign, abortHangs, stuckPart, loggerHangs, loggerFails} limits = do
   fake <-
     Fake
       <$> newIORef []
       <*> newIORef 0
       <*> newIORef 0
       <*> newIORef 0
+      <*> newIORef []
       <*> newIORef 0
       <*> newIORef mempty
       <*> newIORef mempty
@@ -113,7 +138,10 @@ newFakeHost Responses {pages, delay, uploadDelay, failUploads, failPresign, abor
               pure (UploadId "upload-1"),
             uploadPart = \_ _ partNumber bytes -> do
               bump fake.partsStarted
-              when (uploadDelay > 0) (threadDelay uploadDelay `onException` bump fake.partsCancelled)
+              atomicModifyIORef' fake.partNumbersStarted \started -> (partNumber : started, ())
+              if stuckPart == Just partNumber
+                then uninterruptibleMask_ (threadDelay 2_000_000)
+                else when (uploadDelay > 0) (threadDelay uploadDelay `onException` bump fake.partsCancelled)
               when failUploads (throwString "connection reset by 10.0.0.1, x-hasura-admin-secret: hunter2")
               atomicModifyIORef' fake.parts \stored -> (Map.insert partNumber bytes stored, ())
               pure (ETag ("etag-" <> encodeUtf8 (tshow partNumber))),
@@ -133,7 +161,10 @@ newFakeHost Responses {pages, delay, uploadDelay, failUploads, failPresign, abor
           { resetProgress = bump fake.resets,
             recordProgress = \p -> modifyIORef' fake.progress (<> [p])
           }
-      logWarning message = atomicModifyIORef' fake.warnings \logged -> (logged <> [message], ())
+      logWarning message = do
+        when loggerHangs (forever (threadDelay 1_000_000))
+        when loggerFails (throwString "the log is unavailable")
+        atomicModifyIORef' fake.warnings \logged -> (logged <> [message], ())
   pure (fake, ExportHost {graphql, objectStore, progressStore, limits, logWarning})
 
 linkExpiry :: UTCTime
@@ -267,8 +298,7 @@ testUploadFailure = do
   (fake, host) <- newFakeHost (responses threePages) {failUploads = True} limitsFor
   outcome <- runExport host (request Csv)
   outcome @?= Left temporaryFailure
-  warnings <- readIORef fake.warnings
-  assertBool ("the details are logged: " <> show warnings) (any ("connection reset" `Text.isInfixOf`) warnings)
+  eventuallyWarned fake ("connection reset" `Text.isInfixOf`)
   readIORef fake.uploadsAborted >>= (@?= 1)
 
 testXlsxExport :: IO ()
@@ -369,7 +399,8 @@ testPartLimit = do
   (fake, host) <- newFakeHost (responses threePages) limits
   runExport host (request Csv)
     >>= (@?= Left (Fatal "The file needs more than 1 parts, the most the object store takes: the part size (1 bytes) must be larger"))
-  readIORef fake.parts >>= (@?= [1]) . Map.keys
+  -- Part 1 may be cancelled before it lands; part 2 must never start.
+  readIORef fake.partNumbersStarted >>= \started -> assertBool ("part 2 never starts: " <> show started) (2 `notElem` started)
   readIORef fake.uploadsAborted >>= (@?= 1)
 
 testPresignFailure :: IO ()
@@ -385,8 +416,7 @@ testStalledAbort = do
   (fake, host) <- newFakeHost (responses threePages) {failUploads = True, abortHangs = True} limits
   outcome <- timeout 10_000_000 (runExport host (request Csv))
   outcome @?= Just (Left temporaryFailure)
-  warnings <- readIORef fake.warnings
-  assertBool ("the hung abort is logged: " <> show warnings) ("Gave up aborting the upload after 1 seconds" `elem` warnings)
+  eventuallyWarned fake (== stoppedWaiting)
 
 testCancellation :: IO ()
 testCancellation = do
@@ -402,3 +432,79 @@ testCancellation = do
   readIORef fake.parts >>= (@?= mempty)
   where
     untilM check = check >>= \done -> unless done (threadDelay 10_000 >> untilM check)
+
+stoppedWaiting :: Text
+stoppedWaiting = "Stopped waiting for the upload to be aborted after 1 seconds; it goes on in the background"
+
+-- | Wait, up to ten seconds, until a check holds.
+eventually :: String -> IO Bool -> IO ()
+eventually what check = do
+  held <- timeout 10_000_000 (untilM check)
+  assertBool what (isJust held)
+  where
+    untilM c = c >>= \done -> unless done (threadDelay 10_000 >> untilM c)
+
+-- | Warnings are logged from their own thread: wait for one.
+eventuallyWarned :: Fake -> (Text -> Bool) -> IO ()
+eventuallyWarned fake matches =
+  eventually "the warning is logged" (any matches <$> readIORef fake.warnings)
+
+-- | One row per page, two pages a part each, and a third page past the row
+-- limit, so the export fails with both parts uploading.
+oneRowPages :: [Either Int LByteString]
+oneRowPages = [Right (page [(1, "a")]), Right (page [(2, "b")]), Right (page [(3, "c")])]
+
+rowLimitOfTwo :: ExportError
+rowLimitOfTwo = Fatal "CSV generation exceeded row limit: processed 3 rows, maximum is 2"
+
+testStuckPart :: IO ()
+testStuckPart = do
+  let limits = limitsFor {partBytes = 1, maxRows = 2, cleanupSeconds = 1}
+  (fake, host) <- newFakeHost (responses oneRowPages) {uploadDelay = 60_000_000, stuckPart = Just 1} limits
+  outcome <- timeout 10_000_000 (runExport host (request Csv))
+  outcome @?= Just (Left rowLimitOfTwo)
+  eventually "part 2 is cancelled without waiting for part 1" ((> 0) <$> readIORef fake.partsCancelled)
+  eventuallyWarned fake (== stoppedWaiting)
+  eventually "the upload is aborted once part 1 stops" ((== 1) <$> readIORef fake.uploadsAborted)
+
+testHangingLogger :: IO ()
+testHangingLogger = do
+  let limits = limitsFor {partBytes = 1, maxRows = 2, cleanupSeconds = 1}
+  (_, host) <- newFakeHost (responses oneRowPages) {abortHangs = True, loggerHangs = True} limits
+  outcome <- timeout 10_000_000 (runExport host (request Csv))
+  outcome @?= Just (Left rowLimitOfTwo)
+
+testThrowingLogger :: IO ()
+testThrowingLogger = do
+  -- The schema request fails, so the export logs a warning and goes on.
+  (_, host) <- newFakeHost (responses (Left 500 : threePages)) {loggerFails = True} limitsFor
+  outcome <- runExport host (request Csv) {detectNumericColumns = True}
+  fmap (fmap (.rowCount)) (exportedFile <$> outcome) @?= Right (Just 3)
+  where
+    exportedFile = \case
+      Exported file -> Just file
+      NothingToExport -> Nothing
+
+testOffset :: IO ()
+testOffset =
+  fatalBeforeAnyRequest
+    (Text.replace "order_by: $orderBy)" "order_by: $orderBy, offset: 1)" paymentsQuery)
+    "The query's root field can't have an offset argument: it would skip rows on every page"
+
+testDistinctOn :: IO ()
+testDistinctOn =
+  fatalBeforeAnyRequest
+    (Text.replace "order_by: $orderBy)" "order_by: $orderBy, distinct_on: [note])" paymentsQuery)
+    "The query's root field can't have a distinct_on argument: paging after the last row can export a group twice"
+
+testOwnLimit :: IO ()
+testOwnLimit =
+  fatalBeforeAnyRequest
+    (Text.replace "limit: $rowLimit" "limit: 1" paymentsQuery)
+    "The query's root field must have limit: $rowLimit, so the engine sets each page's size"
+
+testZeroTimeout :: IO ()
+testZeroTimeout = do
+  (fake, host) <- newFakeHost (responses threePages) limitsFor {timeoutSeconds = Just 0}
+  runExport host (request Csv) >>= (@?= Left (Fatal "The export's timeout must be positive; it is 0 seconds"))
+  readIORef fake.requests >>= (@?= [])

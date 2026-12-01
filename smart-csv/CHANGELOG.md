@@ -66,8 +66,9 @@ separately; see [docs/releases.md](../docs/releases.md).
   (`httpGraphqlClient` for HTTP), an `ObjectStore`, a `ProgressStore` and
   `Limits`. It returns `Exported`, `NothingToExport`, or a `Retryable` or `Fatal`
   error. It refuses a query it can't page safely (a mutation, a fragment as the
-  root, a root without `order_by`), and cancels and aborts its upload when it
-  fails or is cancelled. See [docs/engine.md](../docs/engine.md). New
+  root, a root without `order_by` or `limit: $rowLimit`, or with `offset` or
+  `distinct_on`), and cancels and aborts its upload when it fails or is
+  cancelled. See [docs/engine.md](../docs/engine.md). New
   dependencies: `http-client` and `http-types`.
 
 ## 0.1.0.0

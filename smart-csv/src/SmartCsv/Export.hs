@@ -50,8 +50,8 @@ import Data.List.NonEmpty (nonEmpty)
 import Data.Morpheus.Core (parseRequest)
 import Data.Morpheus.Internal.Ext (Result (..))
 import Data.Morpheus.Types.IO (GQLRequest (..))
-import Data.Morpheus.Internal.Utils (IsMap (member))
-import Data.Morpheus.Types.Internal.AST (ExecutableDocument (..), Operation (..), OperationType (..), RAW, Selection (..), unpackName)
+import Data.Morpheus.Internal.Utils qualified as Morpheus
+import Data.Morpheus.Types.Internal.AST (Argument (..), ExecutableDocument (..), Operation (..), OperationType (..), RAW, Ref (..), Selection (..), Value (..), unpackName)
 import Data.Sequence (Seq (..))
 import Data.Sequence qualified as Seq
 import Data.Text qualified as Text
@@ -83,7 +83,10 @@ data ExportRequest = ExportRequest
     exportFormat :: ExportFormat,
     csvFormat :: CsvFormat,
     -- | Where the file goes: the object key is this prefix, then the query's root
-    -- field and the format's extension (@payments.csv@).
+    -- field and the format's extension (@payments.csv@).  It must be unique to
+    -- the export (the runner uses @smartPaymentCsv/<shard>/<csv id>/@): two
+    -- exports with the same prefix and root write the same object, and the
+    -- second replaces the file behind the first one's link.
     objectKeyPrefix :: Text
   }
 
@@ -115,6 +118,11 @@ newtype ETag = ETag ByteString
 
 -- | Where the file goes.  Each part but the last is at least 'partBytes' long, so
 -- an S3 bucket fits.  Exceptions count as retryable.
+--
+-- If the export is cancelled while 'startUpload' waits for the store, the store
+-- may create an upload the engine never learns about, so it can't abort it.  Give
+-- the bucket a rule that expires incomplete multipart uploads (an S3 lifecycle
+-- rule with @AbortIncompleteMultipartUpload@).
 data ObjectStore m = ObjectStore
   { -- | Start a multipart upload to this key, with this content type if given.
     startUpload :: Text -> Maybe Text -> m UploadId,
@@ -301,28 +309,33 @@ runExport host request = do
 temporaryFailureMessage :: Text
 temporaryFailureMessage = "The export failed because of a temporary error, such as a lost connection. It may succeed if it runs again."
 
--- | Cancel the parts still uploading and abort the upload, in a thread of their
--- own, and wait for them at most 'cleanupSeconds'.
+-- | Cancel the parts still uploading and abort the upload, and wait for that at
+-- most 'cleanupSeconds'.
+--
+-- Every part is cancelled at once, each from its own thread, so one slow to stop
+-- can't hold up the others.  The abort follows once they have all stopped, so
+-- that no part lands after it.  If the wait runs out, the cleanup goes on in the
+-- background, abort included: only the export's result stops waiting for it.
 cleanUp :: (MonadUnliftIO m) => ExportHost m -> IORef (Maybe (UploadId, Text)) -> IORef (Seq PendingPart) -> m ()
 cleanUp host uploadRef pendingRef = do
+  pending <- readIORef pendingRef
+  cancellations <- for (toList pending) \part -> async (cancel part.upload)
   worker <- asyncWithUnmask \unmask -> unmask do
-    readIORef pendingRef >>= traverse_ (cancel . (.upload))
+    traverse_ waitCatch cancellations
     readIORef uploadRef >>= traverse_ \(uploadId, objectKey) ->
-      host.objectStore.abortUpload uploadId objectKey
+      tryAny (host.objectStore.abortUpload uploadId objectKey) >>= either
+        (\exception -> warn host ("Could not abort the upload: " <> Text.pack (displayException exception)))
+        pure
   timer <- async (threadDelay (max 0 host.limits.cleanupSeconds * 1_000_000))
-  finished <- uninterruptibleMask_ (atomically ((Just <$> waitCatchSTM worker) <|> (Nothing <$ waitSTM timer)))
+  finished <- uninterruptibleMask_ (atomically ((True <$ waitCatchSTM worker) <|> (False <$ waitSTM timer)))
   cancel timer
-  case finished of
-    Just (Right ()) -> pure ()
-    Just (Left exception) -> warn host ("Could not abort the upload: " <> Text.pack (displayException exception))
-    Nothing -> do
-      -- Left to finish on its own, without holding up the export's result.
-      void (async (cancel worker))
-      warn host ("Gave up aborting the upload after " <> tshow host.limits.cleanupSeconds <> " seconds")
+  unless finished
+    $ warn host ("Stopped waiting for the upload to be aborted after " <> tshow host.limits.cleanupSeconds <> " seconds; it goes on in the background")
 
--- | Log a warning, never failing because of it.
+-- | Log a warning from a thread of its own, so a logger that fails or hangs
+-- never fails or holds up the export.
 warn :: (MonadUnliftIO m) => ExportHost m -> Text -> m ()
-warn host message = void (tryAny (host.logWarning message))
+warn host message = void (async (void (tryAny (host.logWarning message))))
 
 export ::
   forall m.
@@ -340,6 +353,9 @@ export host request uploadRef pendingRef uploadedRef = do
   let limits = host.limits
   when (limits.pageSize <= 0)
     $ failWith (Fatal ("The export's page size must be positive; it is " <> tshow limits.pageSize))
+  for_ limits.timeoutSeconds \seconds ->
+    when (seconds <= 0)
+      $ failWith (Fatal ("The export's timeout must be positive; it is " <> tshow seconds <> " seconds"))
   RootField {selection = rootSelection, name = root, responseKey} <- either (failWith . Fatal) pure (rootFieldOf request.query)
   let objectKey = request.objectKeyPrefix <> root <> "." <> ExportFormat.exportFormatExtension request.exportFormat
       contentType = ExportFormat.exportFormatContentType request.exportFormat
@@ -459,7 +475,9 @@ data RootField = RootField
 
 -- | The query's first root field: its name is the file's name, and its
 -- selection gives the file's columns.  Only what can be paged safely passes: a
--- query, not a mutation, whose root is a field ordered with @order_by@.
+-- query, not a mutation, whose root is a field ordered with @order_by@, its page
+-- size set by @limit: $rowLimit@, and without @offset@ or @distinct_on@, which
+-- would apply to every page.
 rootFieldOf :: GenericQuery -> Either Text RootField
 rootFieldOf genericQuery =
   case parseRequest GQLRequest {query = genericQuery.query, operationName = Nothing, variables = Nothing} of
@@ -471,8 +489,18 @@ rootFieldOf genericQuery =
       case toList operation.operationSelection of
         [] -> Left "SelectionSet is empty, could not infer root query"
         selection@Selection {} : _ -> do
-          unless ("order_by" `member` selection.selectionArguments)
+          let arguments = selection.selectionArguments
+              limitIsRowLimit = case Morpheus.lookup "limit" arguments of
+                Just Argument {argumentValue = VariableValue Ref {refName = "rowLimit"}} -> True
+                _ -> False
+          unless (Morpheus.member "order_by" arguments)
             $ Left "The query's root field must have an order_by argument, so its rows come in the order of the pagination key"
+          unless limitIsRowLimit
+            $ Left "The query's root field must have limit: $rowLimit, so the engine sets each page's size"
+          when (Morpheus.member "offset" arguments)
+            $ Left "The query's root field can't have an offset argument: it would skip rows on every page"
+          when (Morpheus.member "distinct_on" arguments)
+            $ Left "The query's root field can't have a distinct_on argument: paging after the last row can export a group twice"
           let name = unpackName selection.selectionName
           Right RootField {selection, name, responseKey = maybe name unpackName selection.selectionAlias}
         _ : _ -> Left "The query's root must be a field, not a fragment"
@@ -540,7 +568,7 @@ markNumericColumns host columnConfig rootSelection = do
         Right (Right body) -> Aeson.eitherDecodeStrict body >>= Schema.parseIntrospectionResponse
   case schema of
     Left err -> do
-      host.logWarning ("Could not read the GraphQL schema, numbers sent as strings keep their decimal point: " <> Text.pack err)
+      warn host ("Could not read the GraphQL schema, numbers sent as strings keep their decimal point: " <> Text.pack err)
       pure columnConfig
     Right schemaTypes ->
       pure (Schema.markNumericColumns (Schema.numericColumns schemaTypes columnConfig rootSelection) columnConfig)
@@ -566,7 +594,10 @@ httpGraphqlClient manager url headers = do
                 request0
                   { Http.method = "POST",
                     Http.requestBody = Http.RequestBodyLBS body,
-                    Http.requestHeaders = ("Content-Type", "application/json") : headers
+                    Http.requestHeaders = ("Content-Type", "application/json") : headers,
+                    -- A redirect comes back as its status, never as the body of
+                    -- another request.
+                    Http.redirectCount = 0
                   }
           liftIO $ Http.withResponse request manager \response -> do
             let status = Http.Types.statusCode (Http.responseStatus response)
