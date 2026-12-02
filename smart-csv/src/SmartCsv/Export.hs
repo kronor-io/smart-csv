@@ -53,7 +53,7 @@ import Data.Morpheus.Types.IO (GQLRequest (..))
 import Data.Morpheus.Internal.Utils qualified as Morpheus
 import Data.Aeson.Key qualified as Aeson.Key
 import Data.Aeson.KeyMap qualified as Aeson.KeyMap
-import Data.Morpheus.Types.Internal.AST (Argument (..), ExecutableDocument (..), FieldName, ObjectEntry (..), Operation (..), OperationType (..), RAW, Ref (..), Selection (..), Value (..), unpackName)
+import Data.Morpheus.Types.Internal.AST (Argument (..), ExecutableDocument (..), FieldName, ObjectEntry (..), Operation (..), OperationType (..), RAW, Ref (..), Selection (..), Value (..), Variable (..), VariableContent (..), VariableDefinitions, unpackName)
 import Data.Sequence (Seq (..))
 import Data.Sequence qualified as Seq
 import Data.Text qualified as Text
@@ -537,7 +537,7 @@ rootFieldOf genericQuery =
                 _ -> False
           paginationFields <- case Morpheus.lookup "order_by" arguments <|> Morpheus.lookup "orderBy" arguments of
             Nothing -> Left "The query's root field must have an order_by (or orderBy) argument, so its rows come in the order of the pagination key"
-            Just Argument {argumentValue} -> orderFields genericQuery argumentValue
+            Just Argument {argumentValue} -> orderFields genericQuery operation.operationArguments argumentValue
           unless (any (usesVariable "paginationCondition" . (.argumentValue)) (toList arguments))
             $ Left "The query's root field must use $paginationCondition in its arguments, so each page starts after the one before"
           unless limitIsRowLimit
@@ -554,9 +554,9 @@ rootFieldOf genericQuery =
 -- pagination key: a cursor on any other field would skip or repeat rows.  An
 -- order that names no field (empty, null, @[{}]@, or a variable that is
 -- missing) sorts by nothing.
-orderFields :: GenericQuery -> Value RAW -> Either Text (NonEmpty PaginationField)
-orderFields genericQuery order =
-  case Pagination.parseOrderByFields (orderJson order) of
+orderFields :: GenericQuery -> VariableDefinitions RAW -> Value RAW -> Either Text (NonEmpty PaginationField)
+orderFields genericQuery definitions order =
+  orderByFields (orderJson order) >>= \case
     [] -> Left "The query's root field orders by nothing: its order_by must name at least one field"
     firstField : otherFields
       | firstField.paginationFieldName == paginationKey -> Right (firstField :| otherFields)
@@ -564,20 +564,56 @@ orderFields genericQuery order =
           Left ("The query's root field must be ordered by its pagination key, " <> paginationKey <> ", first; it is ordered by " <> firstField.paginationFieldName <> " first")
   where
     paginationKey = Aeson.Key.toText (Query.resolvePaginationKey genericQuery)
-    -- The order as Hasura receives it, with its variables' values.
+    -- The order as Hasura receives it, with its variables' values: as the
+    -- request sends them, or the query's defaults for those it leaves out.
     orderJson :: Value RAW -> Aeson.Value
     orderJson = \case
-      VariableValue Ref {refName} -> fromMaybe Aeson.Null (variableValue genericQuery refName)
+      VariableValue Ref {refName} ->
+        fromMaybe Aeson.Null (requestVariable genericQuery refName <|> (declaredDefault =<< Morpheus.lookup refName definitions))
       Object entries -> Aeson.object [(Aeson.Key.fromText (unpackName entry.entryName), orderJson entry.entryValue) | entry <- toList entries]
       List values -> Aeson.toJSON (orderJson <$> values)
       Enum direction -> Aeson.String (unpackName direction)
       Scalar scalar -> Aeson.toJSON scalar
       Null -> Aeson.Null
+    declaredDefault :: Variable RAW -> Maybe Aeson.Value
+    declaredDefault Variable {variableValue = DefaultValue value} = Aeson.toJSON <$> value
+
+-- | The fields an order sorts by, in order, or why the engine can't page by it.
+-- A single order object stands for a list of one, as in GraphQL.  Each object
+-- names one field: GraphQL doesn't define the precedence of an object's fields,
+-- so ties are broken with a list of objects.  Only @asc@ and @desc@ are paged:
+-- the next page's @_gt@ or @_lt@ leaves out nulls, so an order placing them
+-- explicitly isn't followed.  The runner's 'Pagination.parseOrderByFields' is
+-- more lenient: it skips what it can't read.
+orderByFields :: Aeson.Value -> Either Text [PaginationField]
+orderByFields = \case
+  Aeson.Array entries -> concat <$> traverse (fieldsUnder []) (toList entries)
+  order -> fieldsUnder [] order
+  where
+    fieldsUnder path = \case
+      Aeson.Null -> Right []
+      Aeson.Object fields -> case Aeson.KeyMap.toList fields of
+        [] -> Right []
+        [(name, value)] -> fieldsUnder (path <> [Aeson.Key.toText name]) value
+        several ->
+          Left
+            ( "The query's root field orders by several fields in one object ("
+                <> Text.intercalate ", " (Aeson.Key.toText . fst <$> several)
+                <> "), whose precedence GraphQL doesn't define: give each field its own object, in a list"
+            )
+      Aeson.String direction
+        | not (null path) ->
+            let field = Text.intercalate "." path
+             in case Text.toUpper direction of
+                  "ASC" -> Right [Pagination.PaginationField field Pagination.PaginationAsc]
+                  "DESC" -> Right [Pagination.PaginationField field Pagination.PaginationDesc]
+                  _ -> Left ("The query's root field orders by " <> field <> " " <> direction <> ", which the engine can't page by: only asc and desc are supported")
+      _ -> Left "The query's root field's order_by isn't a list of order objects"
 
 -- | A variable's value as the request sends it: 'GenericQuery.orderBy' becomes
 -- @$orderBy@.
-variableValue :: GenericQuery -> FieldName -> Maybe Aeson.Value
-variableValue genericQuery name = case (unpackName name, genericQuery.orderBy) of
+requestVariable :: GenericQuery -> FieldName -> Maybe Aeson.Value
+requestVariable genericQuery name = case (unpackName name, genericQuery.orderBy) of
   ("orderBy", Just orderBy) -> Just orderBy
   (key, _) -> case genericQuery.variables of
     Aeson.Object variables -> Aeson.KeyMap.lookup (Aeson.Key.fromText key) variables

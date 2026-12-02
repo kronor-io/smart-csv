@@ -54,6 +54,9 @@ tests =
       testCase "the cursor follows an $orderBy given as a single object" testSingleOrderObject,
       testCase "an order of empty objects is fatal before any request" testOrderOfEmptyObjects,
       testCase "an order that doesn't start with the pagination key is fatal before any request" testOrderNotByPaginationKey,
+      testCase "an omitted variable in the order takes the query's default" testOrderVariableDefault,
+      testCase "an order placing nulls explicitly is fatal before any request" testNullsPlacement,
+      testCase "an order object naming several fields is fatal before any request" testSeveralFieldsInOneObject,
       testCase "a root limit other than $rowLimit is fatal before any request" testOwnLimit,
       testCase "a timeout of zero is fatal before any request" testZeroTimeout,
       testCase "an empty order_by is fatal before any request" testEmptyOrder,
@@ -232,14 +235,17 @@ requestFor :: Text -> ExportFormat -> ExportRequest
 requestFor = requestOrderedBy (Just (Aeson.toJSON [Aeson.object ["id" .= ("asc" :: Text)]]))
 
 requestOrderedBy :: Maybe Aeson.Value -> Text -> ExportFormat -> ExportRequest
-requestOrderedBy orderBy queryText exportFormat =
+requestOrderedBy orderBy = requestWith orderBy (Aeson.object [])
+
+requestWith :: Maybe Aeson.Value -> Aeson.Value -> Text -> ExportFormat -> ExportRequest
+requestWith orderBy variables queryText exportFormat =
   ExportRequest
     { query =
         GenericQuery
           { paginationKey = Just "id",
             orderBy,
             query = queryText,
-            variables = Aeson.object []
+            variables
           },
       columnConfig = mempty,
       detectNumericColumns = False,
@@ -426,7 +432,7 @@ testInlineOrder = do
   secondPageCondition (ordered "orderBy: {id: ASC}") >>= (@?= after "_gt")
   secondPageCondition (ordered "order_by: [{id: desc}]") >>= (@?= after "_lt")
   -- With a second field, the cursor follows its direction too.
-  secondPageCondition (ordered "order_by: [{id: asc_nulls_last}, {note: desc}]")
+  secondPageCondition (ordered "order_by: [{id: asc}, {note: desc}]")
     >>= ( @?=
             Just
               ( Aeson.object
@@ -462,6 +468,37 @@ testOrderNotByPaginationKey = do
   fatalBeforeAnyRequest (Text.replace "order_by: $orderBy" "order_by: [{note: asc}, {id: asc}]" paymentsQuery) message
   (fake, host) <- newFakeHost (responses threePages) limitsFor
   runExport host (requestOrderedBy (Just (Aeson.toJSON [Aeson.object ["note" .= ("asc" :: Text)]])) paymentsQuery Csv) >>= (@?= Left (Fatal message))
+  readIORef fake.requests >>= (@?= [])
+
+-- | @$dir@ is declared with a default: left out of the request, Hasura applies
+-- it; sent as null, the order names no field.
+testOrderVariableDefault :: IO ()
+testOrderVariableDefault = do
+  let queryText =
+        "query Payments($rowLimit: Int, $paginationCondition: payments_bool_exp, $dir: order_by = desc) { payments(limit: $rowLimit, where: $paginationCondition, order_by: {id: $dir}) { id note } }"
+      withVariables variables = requestWith Nothing variables queryText Csv
+  secondPageCondition (withVariables (Aeson.object []))
+    >>= (@?= Just (Aeson.object ["id" .= Aeson.object ["_lt" .= ("2" :: Text)]]))
+  secondPageCondition (withVariables (Aeson.object ["dir" .= ("asc" :: Text)]))
+    >>= (@?= Just (Aeson.object ["id" .= Aeson.object ["_gt" .= ("2" :: Text)]]))
+  (fake, host) <- newFakeHost (responses threePages) limitsFor
+  runExport host (withVariables (Aeson.object ["dir" .= Aeson.Null]))
+    >>= (@?= Left (Fatal "The query's root field orders by nothing: its order_by must name at least one field"))
+  readIORef fake.requests >>= (@?= [])
+
+testNullsPlacement :: IO ()
+testNullsPlacement =
+  fatalBeforeAnyRequest
+    (Text.replace "order_by: $orderBy" "order_by: [{id: asc_nulls_last}]" paymentsQuery)
+    "The query's root field orders by id asc_nulls_last, which the engine can't page by: only asc and desc are supported"
+
+testSeveralFieldsInOneObject :: IO ()
+testSeveralFieldsInOneObject = do
+  let message = "The query's root field orders by several fields in one object (id, note), whose precedence GraphQL doesn't define: give each field its own object, in a list"
+  fatalBeforeAnyRequest (Text.replace "order_by: $orderBy" "orderBy: {id: ASC, note: DESC}" paymentsQuery) message
+  (fake, host) <- newFakeHost (responses threePages) limitsFor
+  runExport host (requestOrderedBy (Just (Aeson.object ["id" .= ("asc" :: Text), "note" .= ("desc" :: Text)])) paymentsQuery Csv)
+    >>= (@?= Left (Fatal message))
   readIORef fake.requests >>= (@?= [])
 
 testOrderByRequired :: IO ()

@@ -71,16 +71,10 @@ separately; see [docs/releases.md](../docs/releases.md).
   `distinct_on`; Hasura's camelCase `orderBy` and `distinctOn` count too), and
   cancels and aborts its upload when it fails or is cancelled. Each page's
   cursor follows the root's own order, written in the query or passed in a
-  variable. See [docs/engine.md](../docs/engine.md). New
+  variable (with the query's default when the request leaves it out); an order
+  it can't follow (several fields in one object, or explicit placement of
+  nulls) is refused. See [docs/engine.md](../docs/engine.md). New
   dependencies: `http-client` and `http-types`.
-
-### Changed
-
-- `parseOrderByFields` reads a single order object as a list of one, as GraphQL
-  does, and Hasura's directions that place nulls (`asc_nulls_last`,
-  `DESC_NULLS_FIRST`, …). It returned no fields for either, so
-  `resolvePaginationFields` fell back to the pagination key, descending, and
-  the runner refused such an `orderBy`.
 
 ## 0.1.0.0
 

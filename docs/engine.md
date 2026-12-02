@@ -43,12 +43,18 @@ paging it is safe, and fails with `Fatal` otherwise:
   `[]`, `[{}]`, `{}` or `null`, nor a variable (such as `$orderBy`, from
   `GenericQuery.orderBy`) whose value is one of those or missing.
 - That order starts with the pagination key. The engine reads it from the
-  argument itself, written in the query (`orderBy: {id: ASC}`) or passed in a
-  variable, a single order object counting as a list of one. The next page
-  asks for the rows after the last row's values of the ordered fields, in each
-  field's direction. The engine can't check the last part: the order needs a
-  unique tie-breaker, or rows that share a key across a page boundary are
-  skipped. That is the host's to supply, in the query or in
+  argument itself, written in the query (`orderBy: {id: ASC}`) or passed in
+  variables; a variable the request leaves out takes the query's default. A
+  single order object counts as a list of one. The next page asks for the rows
+  after the last row's values of the ordered fields, in each field's direction.
+- Each order object names one field (`[{createdAt: desc}, {id: desc}]`, not
+  `{createdAt: desc, id: desc}`): GraphQL doesn't define which of an object's
+  fields comes first. Each direction is `asc` or `desc` (`ASC` or `DESC`):
+  the next page's `_gt` or `_lt` leaves out nulls, so an order placing them
+  (`asc_nulls_last`, …) is refused, and the ordered fields must not be null.
+  The engine can't check that, nor that the order ends in a unique
+  tie-breaker, without which rows that share a key across a page boundary are
+  skipped. Both are the host's to ensure, in the query or in
   `GenericQuery.orderBy`.
 
 While paging, a page that ends on the same cursor as the one before is `Fatal`:

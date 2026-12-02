@@ -88,12 +88,7 @@ resolvePaginationFields paginationKey queryVariables =
           _ -> []
       _ -> []
 
--- | The fields an order sorts by, in order.  GraphQL takes a single order object
--- where a list is expected, as a list of one, and so does this.  A direction is
--- Hasura's, in either naming convention: @asc@ or @ASC@, and the variants that
--- place nulls (@asc_nulls_last@, @DESC_NULLS_FIRST@, …).
 parseOrderByFields :: Aeson.Value -> [PaginationField]
-parseOrderByFields orderObject@(Aeson.Object _) = parseOrderByFields (Aeson.Array (pure orderObject))
 parseOrderByFields (Aeson.Array orderByValues) = concatMap parseOrderByEntry (toList orderByValues)
   where
     parseOrderByEntry :: Aeson.Value -> [PaginationField]
@@ -107,11 +102,10 @@ parseOrderByFields (Aeson.Array orderByValues) = concatMap parseOrderByEntry (to
       concatMap (parseOrderByComponent (path <> [Aeson.Key.toText fieldName])) (Aeson.KeyMap.toList nestedOrderObj)
     parseOrderByComponent _ _ = []
 
-    parseDirection directionText = case Text.toUpper directionText of
-      direction
-        | direction `elem` ["ASC", "ASC_NULLS_FIRST", "ASC_NULLS_LAST"] -> Just PaginationAsc
-        | direction `elem` ["DESC", "DESC_NULLS_FIRST", "DESC_NULLS_LAST"] -> Just PaginationDesc
-        | otherwise -> Nothing
+    parseDirection = \case
+      directionText | Text.toUpper directionText == "ASC" -> Just PaginationAsc
+      directionText | Text.toUpper directionText == "DESC" -> Just PaginationDesc
+      _ -> Nothing
 parseOrderByFields _ = []
 
 paginationFieldPath :: Text -> NonEmpty Text
