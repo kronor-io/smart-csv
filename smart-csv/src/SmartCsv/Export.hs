@@ -513,7 +513,9 @@ data RootField = RootField
 -- selection gives the file's columns.  Only what can be paged safely passes: a
 -- query, not a mutation, whose root is a field ordered with @order_by@, its page
 -- size set by @limit: $rowLimit@, and without @offset@ or @distinct_on@, which
--- would apply to every page.
+-- would apply to every page.  Arguments are recognised under both of Hasura's
+-- naming conventions: @order_by@ and @distinct_on@ by default, @orderBy@ and
+-- @distinctOn@ under @graphql-default@.
 rootFieldOf :: GenericQuery -> Either Text RootField
 rootFieldOf genericQuery =
   case parseRequest GQLRequest {query = genericQuery.query, operationName = Nothing, variables = Nothing} of
@@ -529,8 +531,8 @@ rootFieldOf genericQuery =
               limitIsRowLimit = case Morpheus.lookup "limit" arguments of
                 Just Argument {argumentValue = VariableValue Ref {refName = "rowLimit"}} -> True
                 _ -> False
-          case Morpheus.lookup "order_by" arguments of
-            Nothing -> Left "The query's root field must have an order_by argument, so its rows come in the order of the pagination key"
+          case Morpheus.lookup "order_by" arguments <|> Morpheus.lookup "orderBy" arguments of
+            Nothing -> Left "The query's root field must have an order_by (or orderBy) argument, so its rows come in the order of the pagination key"
             Just Argument {argumentValue}
               | orderIsEmpty genericQuery argumentValue ->
                   Left "The query's root field orders by nothing: its order_by must name at least one field"
@@ -541,8 +543,8 @@ rootFieldOf genericQuery =
             $ Left "The query's root field must have limit: $rowLimit, so the engine sets each page's size"
           when (Morpheus.member "offset" arguments)
             $ Left "The query's root field can't have an offset argument: it would skip rows on every page"
-          when (Morpheus.member "distinct_on" arguments)
-            $ Left "The query's root field can't have a distinct_on argument: paging after the last row can export a group twice"
+          when (Morpheus.member "distinct_on" arguments || Morpheus.member "distinctOn" arguments)
+            $ Left "The query's root field can't have a distinct_on (or distinctOn) argument: paging after the last row can export a group twice"
           let name = unpackName selection.selectionName
           Right RootField {selection, name, responseKey = maybe name unpackName selection.selectionAlias}
         _ : _ -> Left "The query's root must be a field, not a fragment"

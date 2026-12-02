@@ -10,7 +10,6 @@ copyright:          2026 Kronor
 license:            BSD-3-Clause
 license-file:       LICENSE
 build-type:         Simple
-extra-source-files: README.md
 extra-doc-files:    CHANGELOG.md
 
 source-repository head

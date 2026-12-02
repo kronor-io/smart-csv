@@ -32,13 +32,14 @@ paging it is safe, and fails with `Fatal` otherwise:
   alias (`p: payments(...)`): the rows are read from the alias, and the file
   and its columns keep the field's name.
 - That field sets its page size with `limit: $rowLimit`, and has no `offset`
-  or `distinct_on`: each would apply to every page, skipping rows or exporting
+  or `distinct_on` (`distinctOn`): each would apply to every page, skipping rows or exporting
   a group twice. A total limit of the query's own isn't supported; the host's
   `maxRows` is the limit.
 - That field uses `$paginationCondition` in its arguments, directly
   (`where: $paginationCondition`) or inside its own filter
   (`where: {_and: [$paginationCondition, ...]}`).
-- That field has an `order_by` argument that names at least one field: not
+- That field has an `order_by` argument (`orderBy` under Hasura's
+  `graphql-default` naming convention) that names at least one field: not
   `[]`, `{}` or `null`, nor a variable (such as `$orderBy`, from
   `GenericQuery.orderBy`) whose value is one of those or missing. The order
   must match the pagination

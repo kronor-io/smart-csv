@@ -67,7 +67,8 @@ separately; see [docs/releases.md](../docs/releases.md).
   `Limits`. It returns `Exported`, `NothingToExport`, or a `Retryable` or `Fatal`
   error. It refuses a query it can't page safely (a mutation, a fragment as the
   root, a root without a non-empty `order_by`, `limit: $rowLimit` or
-  `$paginationCondition`, or with `offset` or `distinct_on`), and cancels and aborts its upload when it fails or is
+  `$paginationCondition`, or with `offset` or `distinct_on`; Hasura's
+  camelCase `orderBy` and `distinctOn` count too), and cancels and aborts its upload when it fails or is
   cancelled. See [docs/engine.md](../docs/engine.md). New
   dependencies: `http-client` and `http-types`.
 

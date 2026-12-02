@@ -211,6 +211,10 @@ jobs:
       # at Kronor's version: fail until _dev/sync-kronor-versions.sh pins it.
       - name: Check every package is pinned to Kronor's version
         run: python3 -I _dev/kronor_versions.py pinned cabal.project.kronor.freeze dist-newstyle/cache/plan.json
+      # Kronor builds the library from its source (a source-repository-package),
+      # which needs every file the package lists to be inside smart-csv/.
+      - name: Package the library as Kronor fetches it
+        run: cabal sdist --project-file=cabal.project.kronor smart-csv
 
   release:
     name: Release

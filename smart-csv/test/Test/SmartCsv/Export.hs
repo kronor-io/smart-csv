@@ -49,6 +49,7 @@ tests =
       testCase "a logger that throws doesn't fail the export" testThrowingLogger,
       testCase "an offset on the root is fatal before any request" testOffset,
       testCase "distinct_on on the root is fatal before any request" testDistinctOn,
+      testCase "Hasura's camelCase names count too: orderBy is an order, distinctOn is refused" testCamelCaseArguments,
       testCase "a root limit other than $rowLimit is fatal before any request" testOwnLimit,
       testCase "a timeout of zero is fatal before any request" testZeroTimeout,
       testCase "an empty order_by is fatal before any request" testEmptyOrder,
@@ -402,7 +403,7 @@ testOrderByRequired :: IO ()
 testOrderByRequired =
   fatalBeforeAnyRequest
     "query Payments($rowLimit: Int, $paginationCondition: payments_bool_exp) { payments(limit: $rowLimit, where: $paginationCondition) { id note } }"
-    "The query's root field must have an order_by argument, so its rows come in the order of the pagination key"
+    "The query's root field must have an order_by (or orderBy) argument, so its rows come in the order of the pagination key"
 
 testZeroPageSize :: IO ()
 testZeroPageSize = do
@@ -544,7 +545,7 @@ testDistinctOn :: IO ()
 testDistinctOn =
   fatalBeforeAnyRequest
     (Text.replace "order_by: $orderBy)" "order_by: $orderBy, distinct_on: [note])" paymentsQuery)
-    "The query's root field can't have a distinct_on argument: paging after the last row can export a group twice"
+    "The query's root field can't have a distinct_on (or distinctOn) argument: paging after the last row can export a group twice"
 
 testOwnLimit :: IO ()
 testOwnLimit =
@@ -614,3 +615,17 @@ testFirstLinkFallback = do
     exportedFile = \case
       Exported file -> Just file
       NothingToExport -> Nothing
+
+-- | Under Hasura's @graphql-default@ naming convention (Kronor's), the root's
+-- arguments are @orderBy@ and @distinctOn@.
+testCamelCaseArguments :: IO ()
+testCamelCaseArguments = do
+  let camelCase = Text.replace "order_by: $orderBy" "orderBy: $orderBy" paymentsQuery
+  (fake, host) <- newFakeHost (responses threePages) limitsFor
+  outcome <- runExport host (requestFor camelCase Csv)
+  either (assertFailure . show) (const (pure ())) outcome
+  objects <- readIORef fake.objects
+  Map.lookup "exports/payments.csv" objects @?= Just expectedCsv
+  fatalBeforeAnyRequest
+    (Text.replace "order_by: $orderBy)" "orderBy: $orderBy, distinctOn: [note])" paymentsQuery)
+    "The query's root field can't have a distinct_on (or distinctOn) argument: paging after the last row can export a group twice"
