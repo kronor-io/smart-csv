@@ -384,14 +384,13 @@ export host request uploadRef pendingRef uploadedRef = do
   for_ limits.timeoutSeconds \seconds ->
     when (seconds <= 0)
       $ failWith (Fatal ("The export's timeout must be positive; it is " <> tshow seconds <> " seconds"))
-  RootField {selection = rootSelection, name = root, responseKey} <- either (failWith . Fatal) pure (rootFieldOf request.query)
+  RootField {selection = rootSelection, name = root, responseKey, paginationFields} <- either (failWith . Fatal) pure (rootFieldOf request.query)
   let objectKey = request.objectKeyPrefix <> root <> "." <> ExportFormat.exportFormatExtension request.exportFormat
       contentType = ExportFormat.exportFormatContentType request.exportFormat
       -- Cells are keyed by column, not header: two columns can share a header.
       fileColumns = Pagination.inferColumns request.columnConfig rootSelection
       headers = Vector.fromList ((.header) <$> fileColumns)
       columnKeys = Vector.fromList ((.key) <$> fileColumns)
-      paginationFields = Query.resolvePaginationFields request.query
   columnConfig <-
     if request.detectNumericColumns
       then markNumericColumns host request.columnConfig rootSelection
@@ -506,14 +505,19 @@ data RootField = RootField
     -- | The field's own name: the file's name, and its columns' prefix.
     name :: Text,
     -- | Where its rows are in the response: its alias, if it has one.
-    responseKey :: Text
+    responseKey :: Text,
+    -- | The fields its rows are ordered by, the pagination key first: each
+    -- page's cursor is built from them.
+    paginationFields :: NonEmpty PaginationField
   }
 
 -- | The query's first root field: its name is the file's name, and its
 -- selection gives the file's columns.  Only what can be paged safely passes: a
--- query, not a mutation, whose root is a field ordered with @order_by@, its page
--- size set by @limit: $rowLimit@, and without @offset@ or @distinct_on@, which
--- would apply to every page.  Arguments are recognised under both of Hasura's
+-- query, not a mutation, whose root is a field ordered with @order_by@ by the
+-- pagination key first, its page size set by @limit: $rowLimit@, and without
+-- @offset@ or @distinct_on@, which would apply to every page.  The order is read
+-- from the root's own argument, written in the query or passed in a variable,
+-- so each page starts where the order Hasura applies left off.  Arguments are recognised under both of Hasura's
 -- naming conventions: @order_by@ and @distinct_on@ by default, @orderBy@ and
 -- @distinctOn@ under @graphql-default@.
 rootFieldOf :: GenericQuery -> Either Text RootField
@@ -531,12 +535,9 @@ rootFieldOf genericQuery =
               limitIsRowLimit = case Morpheus.lookup "limit" arguments of
                 Just Argument {argumentValue = VariableValue Ref {refName = "rowLimit"}} -> True
                 _ -> False
-          case Morpheus.lookup "order_by" arguments <|> Morpheus.lookup "orderBy" arguments of
+          paginationFields <- case Morpheus.lookup "order_by" arguments <|> Morpheus.lookup "orderBy" arguments of
             Nothing -> Left "The query's root field must have an order_by (or orderBy) argument, so its rows come in the order of the pagination key"
-            Just Argument {argumentValue}
-              | orderIsEmpty genericQuery argumentValue ->
-                  Left "The query's root field orders by nothing: its order_by must name at least one field"
-              | otherwise -> Right ()
+            Just Argument {argumentValue} -> orderFields genericQuery argumentValue
           unless (any (usesVariable "paginationCondition" . (.argumentValue)) (toList arguments))
             $ Left "The query's root field must use $paginationCondition in its arguments, so each page starts after the one before"
           unless limitIsRowLimit
@@ -546,24 +547,32 @@ rootFieldOf genericQuery =
           when (Morpheus.member "distinct_on" arguments || Morpheus.member "distinctOn" arguments)
             $ Left "The query's root field can't have a distinct_on (or distinctOn) argument: paging after the last row can export a group twice"
           let name = unpackName selection.selectionName
-          Right RootField {selection, name, responseKey = maybe name unpackName selection.selectionAlias}
+          Right RootField {selection, name, responseKey = maybe name unpackName selection.selectionAlias, paginationFields}
         _ : _ -> Left "The query's root must be a field, not a fragment"
 
--- | An order that sorts by nothing: an empty or null value in the query, or a
--- variable whose value is empty, null or missing.
-orderIsEmpty :: GenericQuery -> Value RAW -> Bool
-orderIsEmpty genericQuery = \case
-  VariableValue Ref {refName} -> maybe True emptyJson (variableValue genericQuery refName)
-  List values -> null values
-  Object entries -> null entries
-  Null -> True
-  _ -> False
+-- | The fields the root's order argument sorts by, which must start with the
+-- pagination key: a cursor on any other field would skip or repeat rows.  An
+-- order that names no field (empty, null, @[{}]@, or a variable that is
+-- missing) sorts by nothing.
+orderFields :: GenericQuery -> Value RAW -> Either Text (NonEmpty PaginationField)
+orderFields genericQuery order =
+  case Pagination.parseOrderByFields (orderJson order) of
+    [] -> Left "The query's root field orders by nothing: its order_by must name at least one field"
+    firstField : otherFields
+      | firstField.paginationFieldName == paginationKey -> Right (firstField :| otherFields)
+      | otherwise ->
+          Left ("The query's root field must be ordered by its pagination key, " <> paginationKey <> ", first; it is ordered by " <> firstField.paginationFieldName <> " first")
   where
-    emptyJson = \case
-      Aeson.Null -> True
-      Aeson.Array values -> null values
-      Aeson.Object fields -> null fields
-      _ -> False
+    paginationKey = Aeson.Key.toText (Query.resolvePaginationKey genericQuery)
+    -- The order as Hasura receives it, with its variables' values.
+    orderJson :: Value RAW -> Aeson.Value
+    orderJson = \case
+      VariableValue Ref {refName} -> fromMaybe Aeson.Null (variableValue genericQuery refName)
+      Object entries -> Aeson.object [(Aeson.Key.fromText (unpackName entry.entryName), orderJson entry.entryValue) | entry <- toList entries]
+      List values -> Aeson.toJSON (orderJson <$> values)
+      Enum direction -> Aeson.String (unpackName direction)
+      Scalar scalar -> Aeson.toJSON scalar
+      Null -> Aeson.Null
 
 -- | A variable's value as the request sends it: 'GenericQuery.orderBy' becomes
 -- @$orderBy@.

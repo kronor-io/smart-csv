@@ -50,6 +50,10 @@ tests =
       testCase "an offset on the root is fatal before any request" testOffset,
       testCase "distinct_on on the root is fatal before any request" testDistinctOn,
       testCase "Hasura's camelCase names count too: orderBy is an order, distinctOn is refused" testCamelCaseArguments,
+      testCase "the cursor follows an order written in the query, in either direction" testInlineOrder,
+      testCase "the cursor follows an $orderBy given as a single object" testSingleOrderObject,
+      testCase "an order of empty objects is fatal before any request" testOrderOfEmptyObjects,
+      testCase "an order that doesn't start with the pagination key is fatal before any request" testOrderNotByPaginationKey,
       testCase "a root limit other than $rowLimit is fatal before any request" testOwnLimit,
       testCase "a timeout of zero is fatal before any request" testZeroTimeout,
       testCase "an empty order_by is fatal before any request" testEmptyOrder,
@@ -273,16 +277,30 @@ testCsvExport = do
   readIORef fake.resets >>= (@?= 1)
   readIORef fake.uploadsAborted >>= (@?= 0)
 
+-- | A variable of a GraphQL request the engine sent.
+variable :: Aeson.Key -> LByteString -> Maybe Aeson.Value
+variable name body = do
+  Aeson.Object fields <- Aeson.decode body
+  Aeson.Object variables <- Aeson.KeyMap.lookup "variables" fields
+  Aeson.KeyMap.lookup name variables
+
+-- | The @$paginationCondition@ of the second request, after the first page
+-- (ids 1 and 2) of 'threePages'.
+secondPageCondition :: ExportRequest -> IO (Maybe Aeson.Value)
+secondPageCondition exportRequest = do
+  (fake, host) <- newFakeHost (responses threePages) limitsFor
+  _ <- runExport host exportRequest
+  bodies <- readIORef fake.requests
+  case bodies of
+    _ : secondBody : _ -> pure (variable "paginationCondition" secondBody)
+    _ -> assertFailure ("expected a second request, got " <> show (length bodies))
+
 testCursorRequests :: IO ()
 testCursorRequests = do
   (fake, host) <- newFakeHost (responses threePages) limitsFor
   _ <- runExport host (request Csv)
   bodies <- readIORef fake.requests
   length bodies @?= 3
-  let variable name body = do
-        Aeson.Object fields <- Aeson.decode body
-        Aeson.Object variables <- Aeson.KeyMap.lookup "variables" fields
-        Aeson.KeyMap.lookup name variables
   case bodies of
     [firstBody, secondBody, thirdBody] -> do
       variable "paginationCondition" firstBody @?= Just (Aeson.object [])
@@ -398,6 +416,53 @@ testRootFragment =
   fatalBeforeAnyRequest
     "query Payments($rowLimit: Int, $paginationCondition: payments_bool_exp) { ...Rows } fragment Rows on query_root { payments(limit: $rowLimit, where: $paginationCondition, order_by: {id: asc}) { id note } }"
     "The query's root must be a field, not a fragment"
+
+-- | An order written in the query, which no variable passes: the cursor still
+-- follows its direction.  A single object stands for a list of one.
+testInlineOrder :: IO ()
+testInlineOrder = do
+  let ordered order = requestOrderedBy Nothing (Text.replace "order_by: $orderBy" order paymentsQuery) Csv
+      after operator = Just (Aeson.object ["id" .= Aeson.object [operator .= ("2" :: Text)]])
+  secondPageCondition (ordered "orderBy: {id: ASC}") >>= (@?= after "_gt")
+  secondPageCondition (ordered "order_by: [{id: desc}]") >>= (@?= after "_lt")
+  -- With a second field, the cursor follows its direction too.
+  secondPageCondition (ordered "order_by: [{id: asc_nulls_last}, {note: desc}]")
+    >>= ( @?=
+            Just
+              ( Aeson.object
+                  [ "_or"
+                      .= [ Aeson.object ["id" .= Aeson.object ["_gt" .= ("2" :: Text)]],
+                           Aeson.object
+                             [ "_and"
+                                 .= [ Aeson.object ["id" .= Aeson.object ["_eq" .= ("2" :: Text)]],
+                                      Aeson.object ["note" .= Aeson.object ["_lt" .= ("b, with a comma" :: Text)]]
+                                    ]
+                             ]
+                         ]
+                  ]
+              )
+        )
+
+testSingleOrderObject :: IO ()
+testSingleOrderObject =
+  secondPageCondition (requestOrderedBy (Just (Aeson.object ["id" .= ("asc" :: Text)])) paymentsQuery Csv)
+    >>= (@?= Just (Aeson.object ["id" .= Aeson.object ["_gt" .= ("2" :: Text)]]))
+
+testOrderOfEmptyObjects :: IO ()
+testOrderOfEmptyObjects = do
+  let message = "The query's root field orders by nothing: its order_by must name at least one field"
+  fatalBeforeAnyRequest (Text.replace "order_by: $orderBy" "orderBy: [{}]" paymentsQuery) message
+  (fake, host) <- newFakeHost (responses threePages) limitsFor
+  runExport host (requestOrderedBy (Just (Aeson.toJSON [Aeson.object []])) paymentsQuery Csv) >>= (@?= Left (Fatal message))
+  readIORef fake.requests >>= (@?= [])
+
+testOrderNotByPaginationKey :: IO ()
+testOrderNotByPaginationKey = do
+  let message = "The query's root field must be ordered by its pagination key, id, first; it is ordered by note first"
+  fatalBeforeAnyRequest (Text.replace "order_by: $orderBy" "order_by: [{note: asc}, {id: asc}]" paymentsQuery) message
+  (fake, host) <- newFakeHost (responses threePages) limitsFor
+  runExport host (requestOrderedBy (Just (Aeson.toJSON [Aeson.object ["note" .= ("asc" :: Text)]])) paymentsQuery Csv) >>= (@?= Left (Fatal message))
+  readIORef fake.requests >>= (@?= [])
 
 testOrderByRequired :: IO ()
 testOrderByRequired =

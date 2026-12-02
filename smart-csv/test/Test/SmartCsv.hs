@@ -22,7 +22,7 @@ import SmartCsv.CsvFormat (CsvFormat (..), DecimalSeparator (..), defaultCsvForm
 import SmartCsv.ErrorHandling (ErrorAction (..), classifyCursorError, classifyHttpStatusError, classifyJsonDecodeError, classifyResponseError, classifyTokenClaimsError)
 import SmartCsv.Flatten (csvify, gatherSelectionNames)
 import SmartCsv.Notification (CompletionEmail (..), EnqueueMeta (..), defaultEnqueueMeta, mkCompletionEmail)
-import SmartCsv.Pagination (CursorError (..), PaginationCursor (..), PaginationDirection (..), PaginationField (..), extractCursorValue, inferColumns, inferHeaders)
+import SmartCsv.Pagination (CursorError (..), PaginationCursor (..), PaginationDirection (..), PaginationField (..), extractCursorValue, inferColumns, inferHeaders, parseOrderByFields)
 import SmartCsv.Query (DecodedResponsePage (..), GenericQuery (..), ResponseError (..), buildRequestBody, csvRowBytes, decodeResponseChunk, decodeResponsePage, decodeResponseRows, decodedResponsePageBytes, resolvePaginationFields, resolvePaginationKey)
 import SmartCsv.Schema (SchemaTypes (..), introspectionRequestBody, markNumericColumns, numericColumns, parseIntrospectionResponse)
 import SmartCsv.TokenClaims (HasuraRoleError (..), ParsedTokenClaims (..), TokenClaimsError (..), parseTokenClaims, selectHasuraRole)
@@ -51,6 +51,7 @@ tests =
       testCase "resolvePaginationKey uses default createdAt" testResolvePaginationKeyDefault,
       testCase "resolvePaginationFields uses orderBy when it matches pagination key" testResolvePaginationFieldsUsesOrderBy,
       testCase "resolvePaginationFields uses explicit nested orderBy" testResolvePaginationFieldsNestedOrderBy,
+      testCase "parseOrderByFields reads a single order object and every Hasura direction" testParseOrderByFields,
       testCase "buildRequestBody injects pagination variables" testBuildRequestBody,
       testCase "buildRequestBody injects lexicographic pagination conditions" testBuildRequestBodyComposite,
       testCase "buildRequestBody injects explicit orderBy" testBuildRequestBodyExplicitOrderBy,
@@ -270,6 +271,18 @@ testResolvePaginationFieldsNestedOrderBy = do
             variables = Aeson.object []
           }
   resolvePaginationFields gq @?= nestedPaginationFields
+
+testParseOrderByFields :: IO ()
+testParseOrderByFields = do
+  parseOrderByFields (Aeson.object [("id", Aeson.String "asc")]) @?= [PaginationField "id" PaginationAsc]
+  parseOrderByFields
+    ( Aeson.toJSON
+        [ Aeson.object [("createdAt", Aeson.String "desc_nulls_last")],
+          Aeson.object [("id", Aeson.String "ASC_NULLS_FIRST")]
+        ]
+    )
+    @?= [PaginationField "createdAt" PaginationDesc, PaginationField "id" PaginationAsc]
+  parseOrderByFields (Aeson.toJSON [Aeson.object []]) @?= []
 
 testBuildRequestBody :: IO ()
 testBuildRequestBody = do
