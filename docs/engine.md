@@ -44,8 +44,13 @@ paging it is safe, and fails with `Fatal` otherwise:
   `GenericQuery.orderBy`) whose value is one of those or missing.
 - That order starts with the pagination key. The engine reads it from the
   argument itself, written in the query (`orderBy: {id: ASC}`) or passed in
-  variables; a variable the request leaves out takes the query's default. A
-  single order object counts as a list of one. The next page asks for the rows
+  variables; a variable the request leaves out takes the query's default, or,
+  with none, drops its entry, as in GraphQL. A single order object counts as a
+  list of one.
+- The root selects every field it is ordered by, directly or in an inline
+  fragment, under any alias: each page starts after the last row's values of
+  them, read from the first selection the row has a value for. A field
+  selected only in a named fragment isn't found, and the query is refused. The next page asks for the rows
   after the last row's values of the ordered fields, in each field's direction.
 - Each order object names one field (`[{createdAt: desc}, {id: desc}]`, not
   `{createdAt: desc, id: desc}`): GraphQL doesn't define which of an object's

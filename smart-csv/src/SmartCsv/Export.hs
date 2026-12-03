@@ -537,7 +537,7 @@ rootFieldOf genericQuery =
                 _ -> False
           paginationFields <- case Morpheus.lookup "order_by" arguments <|> Morpheus.lookup "orderBy" arguments of
             Nothing -> Left "The query's root field must have an order_by (or orderBy) argument, so its rows come in the order of the pagination key"
-            Just Argument {argumentValue} -> orderFields genericQuery operation.operationArguments argumentValue
+            Just Argument {argumentValue} -> orderFields genericQuery operation.operationArguments selection argumentValue
           unless (any (usesVariable "paginationCondition" . (.argumentValue)) (toList arguments))
             $ Left "The query's root field must use $paginationCondition in its arguments, so each page starts after the one before"
           unless limitIsRowLimit
@@ -551,15 +551,20 @@ rootFieldOf genericQuery =
         _ : _ -> Left "The query's root must be a field, not a fragment"
 
 -- | The fields the root's order argument sorts by, which must start with the
--- pagination key: a cursor on any other field would skip or repeat rows.  An
+-- pagination key (a cursor on any other field would skip or repeat rows) and be
+-- selected, so each page's last row has their values.  An
 -- order that names no field (empty, null, @[{}]@, or a variable that is
 -- missing) sorts by nothing.
-orderFields :: GenericQuery -> VariableDefinitions RAW -> Value RAW -> Either Text (NonEmpty PaginationField)
-orderFields genericQuery definitions order =
+orderFields :: GenericQuery -> VariableDefinitions RAW -> Selection RAW -> Value RAW -> Either Text (NonEmpty PaginationField)
+orderFields genericQuery definitions selection order =
   orderByFields (orderJson order) >>= \case
     [] -> Left "The query's root field orders by nothing: its order_by must name at least one field"
     firstField : otherFields
-      | firstField.paginationFieldName == paginationKey -> Right (firstField :| otherFields)
+      | firstField.paginationFieldName == paginationKey -> do
+          for_ (firstField : otherFields) \field ->
+            when (null (Pagination.findResponsePaths (Pagination.paginationFieldPath field.paginationFieldName) selection))
+              $ Left ("The query's root field is ordered by " <> field.paginationFieldName <> ", which it doesn't select (outside a named fragment): each page starts after the last row's value of it")
+          Right (firstField :| otherFields)
       | otherwise ->
           Left ("The query's root field must be ordered by its pagination key, " <> paginationKey <> ", first; it is ordered by " <> firstField.paginationFieldName <> " first")
   where
@@ -567,14 +572,19 @@ orderFields genericQuery definitions order =
     -- The order as Hasura receives it, with its variables' values: as the
     -- request sends them, or the query's defaults for those it leaves out.
     orderJson :: Value RAW -> Aeson.Value
-    orderJson = \case
+    orderJson = fromMaybe Aeson.Null . resolved
+    -- Nothing for a variable the request leaves out and the query gives no
+    -- default: GraphQL treats it as not given, so an object drops its entry.
+    resolved :: Value RAW -> Maybe Aeson.Value
+    resolved = \case
       VariableValue Ref {refName} ->
-        fromMaybe Aeson.Null (requestVariable genericQuery refName <|> (declaredDefault =<< Morpheus.lookup refName definitions))
-      Object entries -> Aeson.object [(Aeson.Key.fromText (unpackName entry.entryName), orderJson entry.entryValue) | entry <- toList entries]
-      List values -> Aeson.toJSON (orderJson <$> values)
-      Enum direction -> Aeson.String (unpackName direction)
-      Scalar scalar -> Aeson.toJSON scalar
-      Null -> Aeson.Null
+        requestVariable genericQuery refName <|> (declaredDefault =<< Morpheus.lookup refName definitions)
+      Object entries ->
+        Just (Aeson.object [(Aeson.Key.fromText (unpackName entry.entryName), value) | entry <- toList entries, Just value <- [resolved entry.entryValue]])
+      List values -> Just (Aeson.toJSON (orderJson <$> values))
+      Enum direction -> Just (Aeson.String (unpackName direction))
+      Scalar scalar -> Just (Aeson.toJSON scalar)
+      Null -> Just Aeson.Null
     declaredDefault :: Variable RAW -> Maybe Aeson.Value
     declaredDefault Variable {variableValue = DefaultValue value} = Aeson.toJSON <$> value
 
@@ -592,7 +602,8 @@ orderByFields = \case
   where
     fieldsUnder path = \case
       Aeson.Null -> Right []
-      Aeson.Object fields -> case Aeson.KeyMap.toList fields of
+      -- A null entry orders by nothing, as Hasura reads it.
+      Aeson.Object fields -> case filter ((/= Aeson.Null) . snd) (Aeson.KeyMap.toList fields) of
         [] -> Right []
         [(name, value)] -> fieldsUnder (path <> [Aeson.Key.toText name]) value
         several ->

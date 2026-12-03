@@ -76,6 +76,15 @@ separately; see [docs/releases.md](../docs/releases.md).
   nulls) is refused. See [docs/engine.md](../docs/engine.md). New
   dependencies: `http-client` and `http-types`.
 
+### Changed
+
+- `extractCursorValue` finds a pagination field inside inline fragments, and,
+  when the field is selected more than once, reads the first selection the row
+  has a value for (another can be skipped by `@skip` or `@include`). It
+  returned `CursorColumnMissing` for the first, and read only the first
+  selection for the second. `findResponsePaths` and `paginationFieldPath` are
+  exported.
+
 ## 0.1.0.0
 
 The library as split out of Kronor's CSV export.

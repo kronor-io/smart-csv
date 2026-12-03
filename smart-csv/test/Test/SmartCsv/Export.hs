@@ -57,6 +57,9 @@ tests =
       testCase "an omitted variable in the order takes the query's default" testOrderVariableDefault,
       testCase "an order placing nulls explicitly is fatal before any request" testNullsPlacement,
       testCase "an order object naming several fields is fatal before any request" testSeveralFieldsInOneObject,
+      testCase "an order entry whose variable is left out, with no default, is dropped" testOmittedVariableInOrderObject,
+      testCase "the cursor reads a field selected in an inline fragment, under the alias the row has" testCursorThroughFragmentAndAlias,
+      testCase "an order on a field the query doesn't select is fatal before any request" testOrderOnUnselectedField,
       testCase "a root limit other than $rowLimit is fatal before any request" testOwnLimit,
       testCase "a timeout of zero is fatal before any request" testZeroTimeout,
       testCase "an empty order_by is fatal before any request" testEmptyOrder,
@@ -227,6 +230,19 @@ pageUnder key rows =
 paymentsQuery :: Text
 paymentsQuery =
   "query Payments($rowLimit: Int, $paginationCondition: payments_bool_exp, $orderBy: [payments_order_by!]) { payments(limit: $rowLimit, where: $paginationCondition, order_by: $orderBy) { id note } }"
+
+-- | 'paymentsQuery' with this order written in it, and no @$orderBy@.
+inlineOrder :: Text -> Text
+inlineOrder order = Text.replace "order_by: $orderBy" order (Text.replace ", $orderBy: [payments_order_by!]" "" paymentsQuery)
+
+-- | 'paymentsQuery' under Hasura's @graphql-default@ naming convention.
+camelCaseQuery :: Text
+camelCaseQuery =
+  "query Payments($rowLimit: Int, $paginationCondition: PaymentsBoolExp, $orderBy: [PaymentsOrderBy!]) { payments(limit: $rowLimit, where: $paginationCondition, orderBy: $orderBy) { id note } }"
+
+-- | 'camelCaseQuery' with this order written in it, and no @$orderBy@.
+inlineCamelCaseOrder :: Text -> Text
+inlineCamelCaseOrder order = Text.replace "orderBy: $orderBy" order (Text.replace ", $orderBy: [PaymentsOrderBy!]" "" camelCaseQuery)
 
 request :: ExportFormat -> ExportRequest
 request = requestFor paymentsQuery
@@ -427,12 +443,12 @@ testRootFragment =
 -- follows its direction.  A single object stands for a list of one.
 testInlineOrder :: IO ()
 testInlineOrder = do
-  let ordered order = requestOrderedBy Nothing (Text.replace "order_by: $orderBy" order paymentsQuery) Csv
+  let ordered queryText = requestOrderedBy Nothing queryText Csv
       after operator = Just (Aeson.object ["id" .= Aeson.object [operator .= ("2" :: Text)]])
-  secondPageCondition (ordered "orderBy: {id: ASC}") >>= (@?= after "_gt")
-  secondPageCondition (ordered "order_by: [{id: desc}]") >>= (@?= after "_lt")
+  secondPageCondition (ordered (inlineCamelCaseOrder "orderBy: {id: ASC}")) >>= (@?= after "_gt")
+  secondPageCondition (ordered (inlineOrder "order_by: [{id: desc}]")) >>= (@?= after "_lt")
   -- With a second field, the cursor follows its direction too.
-  secondPageCondition (ordered "order_by: [{id: asc}, {note: desc}]")
+  secondPageCondition (ordered (inlineOrder "order_by: [{id: asc}, {note: desc}]"))
     >>= ( @?=
             Just
               ( Aeson.object
@@ -457,7 +473,7 @@ testSingleOrderObject =
 testOrderOfEmptyObjects :: IO ()
 testOrderOfEmptyObjects = do
   let message = "The query's root field orders by nothing: its order_by must name at least one field"
-  fatalBeforeAnyRequest (Text.replace "order_by: $orderBy" "orderBy: [{}]" paymentsQuery) message
+  fatalBeforeAnyRequest (inlineCamelCaseOrder "orderBy: [{}]") message
   (fake, host) <- newFakeHost (responses threePages) limitsFor
   runExport host (requestOrderedBy (Just (Aeson.toJSON [Aeson.object []])) paymentsQuery Csv) >>= (@?= Left (Fatal message))
   readIORef fake.requests >>= (@?= [])
@@ -465,7 +481,7 @@ testOrderOfEmptyObjects = do
 testOrderNotByPaginationKey :: IO ()
 testOrderNotByPaginationKey = do
   let message = "The query's root field must be ordered by its pagination key, id, first; it is ordered by note first"
-  fatalBeforeAnyRequest (Text.replace "order_by: $orderBy" "order_by: [{note: asc}, {id: asc}]" paymentsQuery) message
+  fatalBeforeAnyRequest (inlineOrder "order_by: [{note: asc}, {id: asc}]") message
   (fake, host) <- newFakeHost (responses threePages) limitsFor
   runExport host (requestOrderedBy (Just (Aeson.toJSON [Aeson.object ["note" .= ("asc" :: Text)]])) paymentsQuery Csv) >>= (@?= Left (Fatal message))
   readIORef fake.requests >>= (@?= [])
@@ -489,17 +505,68 @@ testOrderVariableDefault = do
 testNullsPlacement :: IO ()
 testNullsPlacement =
   fatalBeforeAnyRequest
-    (Text.replace "order_by: $orderBy" "order_by: [{id: asc_nulls_last}]" paymentsQuery)
+    (inlineOrder "order_by: [{id: asc_nulls_last}]")
     "The query's root field orders by id asc_nulls_last, which the engine can't page by: only asc and desc are supported"
 
 testSeveralFieldsInOneObject :: IO ()
 testSeveralFieldsInOneObject = do
   let message = "The query's root field orders by several fields in one object (id, note), whose precedence GraphQL doesn't define: give each field its own object, in a list"
-  fatalBeforeAnyRequest (Text.replace "order_by: $orderBy" "orderBy: {id: ASC, note: DESC}" paymentsQuery) message
+  fatalBeforeAnyRequest (inlineCamelCaseOrder "orderBy: {id: ASC, note: DESC}") message
   (fake, host) <- newFakeHost (responses threePages) limitsFor
   runExport host (requestOrderedBy (Just (Aeson.object ["id" .= ("asc" :: Text), "note" .= ("desc" :: Text)])) paymentsQuery Csv)
     >>= (@?= Left (Fatal message))
   readIORef fake.requests >>= (@?= [])
+
+-- | Left out, @$dir@ drops @note@ from the order object, as GraphQL does; given,
+-- the object names two fields.
+testOmittedVariableInOrderObject :: IO ()
+testOmittedVariableInOrderObject = do
+  let queryText =
+        "query Payments($rowLimit: Int, $paginationCondition: payments_bool_exp, $dir: order_by) { payments(limit: $rowLimit, where: $paginationCondition, order_by: {id: desc, note: $dir}) { id note } }"
+  secondPageCondition (requestWith Nothing (Aeson.object []) queryText Csv)
+    >>= (@?= Just (Aeson.object ["id" .= Aeson.object ["_lt" .= ("2" :: Text)]]))
+  (fake, host) <- newFakeHost (responses threePages) limitsFor
+  runExport host (requestWith Nothing (Aeson.object ["dir" .= ("asc" :: Text)]) queryText Csv)
+    >>= (@?= Left (Fatal "The query's root field orders by several fields in one object (id, note), whose precedence GraphQL doesn't define: give each field its own object, in a list"))
+  readIORef fake.requests >>= (@?= [])
+
+-- | @note@ is selected twice: skipped as @optional@, and as @n@ inside an inline
+-- fragment. The row has only @n@.
+testCursorThroughFragmentAndAlias :: IO ()
+testCursorThroughFragmentAndAlias = do
+  let queryText =
+        inlineOrder "order_by: [{id: desc}, {note: asc}]"
+          & Text.replace "{ id note }" "{ id optional: note @skip(if: true) ... on payments { n: note } }"
+      row :: (Int, Text) -> Aeson.Value
+      row (paymentId, note) = Aeson.object ["id" .= paymentId, "n" .= note]
+      pageOf rows = Right (Aeson.encode (Aeson.object ["data" .= Aeson.object ["payments" .= (row <$> rows)]]))
+  (fake, host) <- newFakeHost (responses [pageOf [(2, "b"), (1, "a")], pageOf [(0, "z")]]) limitsFor
+  outcome <- runExport host (requestOrderedBy Nothing queryText Csv)
+  either (assertFailure . show) (const (pure ())) outcome
+  bodies <- readIORef fake.requests
+  case bodies of
+    _ : secondBody : _ ->
+      variable "paginationCondition" secondBody
+        @?= Just
+          ( Aeson.object
+              [ "_or"
+                  .= [ Aeson.object ["id" .= Aeson.object ["_lt" .= ("1" :: Text)]],
+                       Aeson.object
+                         [ "_and"
+                             .= [ Aeson.object ["id" .= Aeson.object ["_eq" .= ("1" :: Text)]],
+                                  Aeson.object ["note" .= Aeson.object ["_gt" .= ("a" :: Text)]]
+                                ]
+                         ]
+                     ]
+              ]
+          )
+    _ -> assertFailure ("expected a second request, got " <> show (length bodies))
+
+testOrderOnUnselectedField :: IO ()
+testOrderOnUnselectedField =
+  fatalBeforeAnyRequest
+    (inlineOrder "order_by: [{id: asc}, {note: asc}]" & Text.replace "{ id note }" "{ id ...Note } fragment Note on payments { note }")
+    "The query's root field is ordered by note, which it doesn't select (outside a named fragment): each page starts after the last row's value of it"
 
 testOrderByRequired :: IO ()
 testOrderByRequired =
@@ -664,7 +731,7 @@ testZeroTimeout = do
 testEmptyOrder :: IO ()
 testEmptyOrder =
   fatalBeforeAnyRequest
-    (Text.replace "order_by: $orderBy" "order_by: []" paymentsQuery)
+    (inlineOrder "order_by: []")
     "The query's root field orders by nothing: its order_by must name at least one field"
 
 testEmptyOrderVariable :: IO ()
@@ -722,12 +789,11 @@ testFirstLinkFallback = do
 -- arguments are @orderBy@ and @distinctOn@.
 testCamelCaseArguments :: IO ()
 testCamelCaseArguments = do
-  let camelCase = Text.replace "order_by: $orderBy" "orderBy: $orderBy" paymentsQuery
   (fake, host) <- newFakeHost (responses threePages) limitsFor
-  outcome <- runExport host (requestFor camelCase Csv)
+  outcome <- runExport host (requestOrderedBy (Just (Aeson.toJSON [Aeson.object ["id" .= ("ASC" :: Text)]])) camelCaseQuery Csv)
   either (assertFailure . show) (const (pure ())) outcome
   objects <- readIORef fake.objects
   Map.lookup "exports/payments.csv" objects @?= Just expectedCsv
   fatalBeforeAnyRequest
-    (Text.replace "order_by: $orderBy)" "orderBy: $orderBy, distinctOn: [note])" paymentsQuery)
+    (Text.replace "orderBy: $orderBy)" "orderBy: $orderBy, distinctOn: [NOTE])" camelCaseQuery)
     "The query's root field can't have a distinct_on (or distinctOn) argument: paging after the last row can export a group twice"

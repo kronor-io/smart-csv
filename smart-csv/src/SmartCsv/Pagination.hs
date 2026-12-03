@@ -5,6 +5,8 @@ module SmartCsv.Pagination
     PaginationField (..),
     encodePaginationCursor,
     extractCursorValue,
+    findResponsePaths,
+    paginationFieldPath,
     inferColumns,
     inferHeaders,
     parseOrderByFields,
@@ -18,7 +20,7 @@ import Data.Aeson.Key qualified as Aeson.Key
 import Data.Aeson.KeyMap qualified as Aeson.KeyMap
 import Data.List.NonEmpty qualified as NonEmpty
 import Data.Map.Strict qualified as Map
-import Data.Morpheus.Types.Internal.AST (RAW, Selection (..), SelectionContent (..), unpackName)
+import Data.Morpheus.Types.Internal.AST (Fragment (..), RAW, Selection (..), SelectionContent (..), unpackName)
 import Data.Scientific (FPFormat (Fixed), floatingOrInteger, formatScientific)
 import RIO
 import RIO.Text qualified as Text
@@ -63,9 +65,12 @@ extractCursorValue :: Selection RAW -> NonEmpty PaginationField -> Aeson.Value -
 extractCursorValue rootSelection paginationFields rowValue = do
   cursorEntries <-
     for (toList paginationFields) $ \PaginationField {paginationFieldName} -> do
-      responsePath <- maybe (Left (CursorColumnMissing paginationFieldName)) Right (findResponsePath (paginationFieldPath paginationFieldName) rootSelection)
-      value <- maybe (Left (CursorValueMissing (Text.intercalate "." (toList responsePath)))) Right (lookupResponsePath responsePath rowValue)
-      cursor <- maybe (Left (CursorValueMissing (Text.intercalate "." (toList responsePath)))) Right (cursorValueText value)
+      responsePaths <- maybe (Left (CursorColumnMissing paginationFieldName)) Right (NonEmpty.nonEmpty (findResponsePaths (paginationFieldPath paginationFieldName) rootSelection))
+      -- The first selection of the field the row has a value for: another can
+      -- be skipped (@skip, @include) or null.
+      cursor <-
+        maybe (Left (CursorValueMissing (Text.intercalate "." (toList (NonEmpty.head responsePaths))))) Right
+          $ asum [cursorValueText =<< lookupResponsePath responsePath rowValue | responsePath <- toList responsePaths]
       Right (paginationFieldName, cursor)
   pure (PaginationCursor (Map.fromList cursorEntries))
 
@@ -114,23 +119,27 @@ paginationFieldPath fieldName =
     [] -> fieldName :| []
     pathPart : rest -> pathPart :| rest
 
-findResponsePath :: NonEmpty Text -> Selection RAW -> Maybe (NonEmpty Text)
-findResponsePath _ InlineFragment {} = Nothing
-findResponsePath _ Spread {} = Nothing
-findResponsePath targetPath sel@(Selection {}) =
-  case sel.selectionContent of
-    SelectionSet sss ->
-      asum
-        [ case child of
-            Selection {}
-              | unpackName child.selectionName == NonEmpty.head targetPath ->
-                  case NonEmpty.nonEmpty (NonEmpty.tail targetPath) of
-                    Nothing -> Just (selectionOutputName child :| [])
-                    Just remainingPath -> (selectionOutputName child NonEmpty.<|) <$> findResponsePath remainingPath child
-            _ -> Nothing
-          | child <- toList sss
-        ]
-    _ -> Nothing
+-- | Every path in the response where a field's value can be, in selection
+-- order: a field can be selected more than once, under different aliases, and
+-- inside inline fragments, whose fields come back alongside the others.  A
+-- named fragment's fields aren't reached: it is defined elsewhere in the
+-- document.
+findResponsePaths :: NonEmpty Text -> Selection RAW -> [NonEmpty Text]
+findResponsePaths targetPath = \case
+  sel@Selection {} -> case sel.selectionContent of
+    SelectionSet children -> concatMap matches (toList children)
+    _ -> []
+  _ -> []
+  where
+    matches = \case
+      child@Selection {}
+        | unpackName child.selectionName == NonEmpty.head targetPath ->
+            case NonEmpty.nonEmpty (NonEmpty.tail targetPath) of
+              Nothing -> [selectionOutputName child :| []]
+              Just remainingPath -> (selectionOutputName child NonEmpty.<|) <$> findResponsePaths remainingPath child
+        | otherwise -> []
+      InlineFragment Fragment {fragmentSelection} -> concatMap matches (toList fragmentSelection)
+      Spread {} -> []
 
 lookupResponsePath :: NonEmpty Text -> Aeson.Value -> Maybe Aeson.Value
 lookupResponsePath (fieldName :| []) (Aeson.Object obj) = Aeson.KeyMap.lookup (Aeson.Key.fromText fieldName) obj
