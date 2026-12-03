@@ -32,20 +32,35 @@ paging it is safe, and fails with `Fatal` otherwise:
   alias (`p: payments(...)`): the rows are read from the alias, and the file
   and its columns keep the field's name.
 - That field sets its page size with `limit: $rowLimit`, and has no `offset`
-  or `distinct_on`: each would apply to every page, skipping rows or exporting
+  or `distinct_on` (`distinctOn`): each would apply to every page, skipping rows or exporting
   a group twice. A total limit of the query's own isn't supported; the host's
   `maxRows` is the limit.
 - That field uses `$paginationCondition` in its arguments, directly
   (`where: $paginationCondition`) or inside its own filter
   (`where: {_and: [$paginationCondition, ...]}`).
-- That field has an `order_by` argument that names at least one field: not
-  `[]`, `{}` or `null`, nor a variable (such as `$orderBy`, from
-  `GenericQuery.orderBy`) whose value is one of those or missing. The order
-  must match the pagination
-  key: the next page asks for the rows after the last row's key, in that order.
-  The engine can't check the last part: the order needs a unique tie-breaker,
-  or rows that share a key across a page boundary are skipped. That is the
-  host's to supply, in the query or in `GenericQuery.orderBy`.
+- That field has an `order_by` argument (`orderBy` under Hasura's
+  `graphql-default` naming convention) that names at least one field: not
+  `[]`, `[{}]`, `{}` or `null`, nor a variable (such as `$orderBy`, from
+  `GenericQuery.orderBy`) whose value is one of those or missing.
+- That order starts with the pagination key. The engine reads it from the
+  argument itself, written in the query (`orderBy: {id: ASC}`) or passed in
+  variables; a variable the request leaves out takes the query's default, or,
+  with none, drops its entry, as in GraphQL. A single order object counts as a
+  list of one.
+- The root selects every field it is ordered by, directly or in an inline
+  fragment, under any alias: each page starts after the last row's values of
+  them, read from the first selection the row has a value for. A field
+  selected only in a named fragment isn't found, and the query is refused. The next page asks for the rows
+  after the last row's values of the ordered fields, in each field's direction.
+- Each order object names one field (`[{createdAt: desc}, {id: desc}]`, not
+  `{createdAt: desc, id: desc}`): GraphQL doesn't define which of an object's
+  fields comes first. Each direction is `asc` or `desc` (`ASC` or `DESC`):
+  the next page's `_gt` or `_lt` leaves out nulls, so an order placing them
+  (`asc_nulls_last`, …) is refused, and the ordered fields must not be null.
+  The engine can't check that, nor that the order ends in a unique
+  tie-breaker, without which rows that share a key across a page boundary are
+  skipped. Both are the host's to ensure, in the query or in
+  `GenericQuery.orderBy`.
 
 While paging, a page that ends on the same cursor as the one before is `Fatal`:
 the query doesn't apply `$paginationCondition` to its rows, and would return the
@@ -124,7 +139,10 @@ differs in what a user can notice only on failure:
   a fragment root as a retryable crash. An aliased root printed no rows.
 - A query whose root has no `order_by`, or no `limit: $rowLimit`, fails; the
   runner exported it in whatever order the server returned, or with the
-  query's own limit ignored after the first page. An `offset` or `distinct_on`
+  query's own limit ignored after the first page. So does an order that doesn't
+  start with the pagination key; the runner paged it by the key, descending.
+  The runner read the order only from `$orderBy`: an order written in the query
+  was paged by the key, descending, whatever its direction. An `offset` or `distinct_on`
   on the root fails; the runner applied it to every page. Check a host's
   queries before it moves to the engine.
 - A failure in the host's callbacks shows the user a general message; the

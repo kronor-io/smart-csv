@@ -53,7 +53,7 @@ import Data.Morpheus.Types.IO (GQLRequest (..))
 import Data.Morpheus.Internal.Utils qualified as Morpheus
 import Data.Aeson.Key qualified as Aeson.Key
 import Data.Aeson.KeyMap qualified as Aeson.KeyMap
-import Data.Morpheus.Types.Internal.AST (Argument (..), ExecutableDocument (..), FieldName, ObjectEntry (..), Operation (..), OperationType (..), RAW, Ref (..), Selection (..), Value (..), unpackName)
+import Data.Morpheus.Types.Internal.AST (Argument (..), ExecutableDocument (..), FieldName, ObjectEntry (..), Operation (..), OperationType (..), RAW, Ref (..), Selection (..), Value (..), Variable (..), VariableContent (..), VariableDefinitions, unpackName)
 import Data.Sequence (Seq (..))
 import Data.Sequence qualified as Seq
 import Data.Text qualified as Text
@@ -384,14 +384,13 @@ export host request uploadRef pendingRef uploadedRef = do
   for_ limits.timeoutSeconds \seconds ->
     when (seconds <= 0)
       $ failWith (Fatal ("The export's timeout must be positive; it is " <> tshow seconds <> " seconds"))
-  RootField {selection = rootSelection, name = root, responseKey} <- either (failWith . Fatal) pure (rootFieldOf request.query)
+  RootField {selection = rootSelection, name = root, responseKey, paginationFields} <- either (failWith . Fatal) pure (rootFieldOf request.query)
   let objectKey = request.objectKeyPrefix <> root <> "." <> ExportFormat.exportFormatExtension request.exportFormat
       contentType = ExportFormat.exportFormatContentType request.exportFormat
       -- Cells are keyed by column, not header: two columns can share a header.
       fileColumns = Pagination.inferColumns request.columnConfig rootSelection
       headers = Vector.fromList ((.header) <$> fileColumns)
       columnKeys = Vector.fromList ((.key) <$> fileColumns)
-      paginationFields = Query.resolvePaginationFields request.query
   columnConfig <-
     if request.detectNumericColumns
       then markNumericColumns host request.columnConfig rootSelection
@@ -506,14 +505,21 @@ data RootField = RootField
     -- | The field's own name: the file's name, and its columns' prefix.
     name :: Text,
     -- | Where its rows are in the response: its alias, if it has one.
-    responseKey :: Text
+    responseKey :: Text,
+    -- | The fields its rows are ordered by, the pagination key first: each
+    -- page's cursor is built from them.
+    paginationFields :: NonEmpty PaginationField
   }
 
 -- | The query's first root field: its name is the file's name, and its
 -- selection gives the file's columns.  Only what can be paged safely passes: a
--- query, not a mutation, whose root is a field ordered with @order_by@, its page
--- size set by @limit: $rowLimit@, and without @offset@ or @distinct_on@, which
--- would apply to every page.
+-- query, not a mutation, whose root is a field ordered with @order_by@ by the
+-- pagination key first, its page size set by @limit: $rowLimit@, and without
+-- @offset@ or @distinct_on@, which would apply to every page.  The order is read
+-- from the root's own argument, written in the query or passed in a variable,
+-- so each page starts where the order Hasura applies left off.  Arguments are recognised under both of Hasura's
+-- naming conventions: @order_by@ and @distinct_on@ by default, @orderBy@ and
+-- @distinctOn@ under @graphql-default@.
 rootFieldOf :: GenericQuery -> Either Text RootField
 rootFieldOf genericQuery =
   case parseRequest GQLRequest {query = genericQuery.query, operationName = Nothing, variables = Nothing} of
@@ -529,44 +535,96 @@ rootFieldOf genericQuery =
               limitIsRowLimit = case Morpheus.lookup "limit" arguments of
                 Just Argument {argumentValue = VariableValue Ref {refName = "rowLimit"}} -> True
                 _ -> False
-          case Morpheus.lookup "order_by" arguments of
-            Nothing -> Left "The query's root field must have an order_by argument, so its rows come in the order of the pagination key"
-            Just Argument {argumentValue}
-              | orderIsEmpty genericQuery argumentValue ->
-                  Left "The query's root field orders by nothing: its order_by must name at least one field"
-              | otherwise -> Right ()
+          paginationFields <- case Morpheus.lookup "order_by" arguments <|> Morpheus.lookup "orderBy" arguments of
+            Nothing -> Left "The query's root field must have an order_by (or orderBy) argument, so its rows come in the order of the pagination key"
+            Just Argument {argumentValue} -> orderFields genericQuery operation.operationArguments selection argumentValue
           unless (any (usesVariable "paginationCondition" . (.argumentValue)) (toList arguments))
             $ Left "The query's root field must use $paginationCondition in its arguments, so each page starts after the one before"
           unless limitIsRowLimit
             $ Left "The query's root field must have limit: $rowLimit, so the engine sets each page's size"
           when (Morpheus.member "offset" arguments)
             $ Left "The query's root field can't have an offset argument: it would skip rows on every page"
-          when (Morpheus.member "distinct_on" arguments)
-            $ Left "The query's root field can't have a distinct_on argument: paging after the last row can export a group twice"
+          when (Morpheus.member "distinct_on" arguments || Morpheus.member "distinctOn" arguments)
+            $ Left "The query's root field can't have a distinct_on (or distinctOn) argument: paging after the last row can export a group twice"
           let name = unpackName selection.selectionName
-          Right RootField {selection, name, responseKey = maybe name unpackName selection.selectionAlias}
+          Right RootField {selection, name, responseKey = maybe name unpackName selection.selectionAlias, paginationFields}
         _ : _ -> Left "The query's root must be a field, not a fragment"
 
--- | An order that sorts by nothing: an empty or null value in the query, or a
--- variable whose value is empty, null or missing.
-orderIsEmpty :: GenericQuery -> Value RAW -> Bool
-orderIsEmpty genericQuery = \case
-  VariableValue Ref {refName} -> maybe True emptyJson (variableValue genericQuery refName)
-  List values -> null values
-  Object entries -> null entries
-  Null -> True
-  _ -> False
+-- | The fields the root's order argument sorts by, which must start with the
+-- pagination key (a cursor on any other field would skip or repeat rows) and be
+-- selected, so each page's last row has their values.  An
+-- order that names no field (empty, null, @[{}]@, or a variable that is
+-- missing) sorts by nothing.
+orderFields :: GenericQuery -> VariableDefinitions RAW -> Selection RAW -> Value RAW -> Either Text (NonEmpty PaginationField)
+orderFields genericQuery definitions selection order =
+  orderByFields (orderJson order) >>= \case
+    [] -> Left "The query's root field orders by nothing: its order_by must name at least one field"
+    firstField : otherFields
+      | firstField.paginationFieldName == paginationKey -> do
+          for_ (firstField : otherFields) \field ->
+            when (null (Pagination.findResponsePaths (Pagination.paginationFieldPath field.paginationFieldName) selection))
+              $ Left ("The query's root field is ordered by " <> field.paginationFieldName <> ", which it doesn't select (outside a named fragment): each page starts after the last row's value of it")
+          Right (firstField :| otherFields)
+      | otherwise ->
+          Left ("The query's root field must be ordered by its pagination key, " <> paginationKey <> ", first; it is ordered by " <> firstField.paginationFieldName <> " first")
   where
-    emptyJson = \case
-      Aeson.Null -> True
-      Aeson.Array values -> null values
-      Aeson.Object fields -> null fields
-      _ -> False
+    paginationKey = Aeson.Key.toText (Query.resolvePaginationKey genericQuery)
+    -- The order as Hasura receives it, with its variables' values: as the
+    -- request sends them, or the query's defaults for those it leaves out.
+    orderJson :: Value RAW -> Aeson.Value
+    orderJson = fromMaybe Aeson.Null . resolved
+    -- Nothing for a variable the request leaves out and the query gives no
+    -- default: GraphQL treats it as not given, so an object drops its entry.
+    resolved :: Value RAW -> Maybe Aeson.Value
+    resolved = \case
+      VariableValue Ref {refName} ->
+        requestVariable genericQuery refName <|> (declaredDefault =<< Morpheus.lookup refName definitions)
+      Object entries ->
+        Just (Aeson.object [(Aeson.Key.fromText (unpackName entry.entryName), value) | entry <- toList entries, Just value <- [resolved entry.entryValue]])
+      List values -> Just (Aeson.toJSON (orderJson <$> values))
+      Enum direction -> Just (Aeson.String (unpackName direction))
+      Scalar scalar -> Just (Aeson.toJSON scalar)
+      Null -> Just Aeson.Null
+    declaredDefault :: Variable RAW -> Maybe Aeson.Value
+    declaredDefault Variable {variableValue = DefaultValue value} = Aeson.toJSON <$> value
+
+-- | The fields an order sorts by, in order, or why the engine can't page by it.
+-- A single order object stands for a list of one, as in GraphQL.  Each object
+-- names one field: GraphQL doesn't define the precedence of an object's fields,
+-- so ties are broken with a list of objects.  Only @asc@ and @desc@ are paged:
+-- the next page's @_gt@ or @_lt@ leaves out nulls, so an order placing them
+-- explicitly isn't followed.  The runner's 'Pagination.parseOrderByFields' is
+-- more lenient: it skips what it can't read.
+orderByFields :: Aeson.Value -> Either Text [PaginationField]
+orderByFields = \case
+  Aeson.Array entries -> concat <$> traverse (fieldsUnder []) (toList entries)
+  order -> fieldsUnder [] order
+  where
+    fieldsUnder path = \case
+      Aeson.Null -> Right []
+      -- A null entry orders by nothing, as Hasura reads it.
+      Aeson.Object fields -> case filter ((/= Aeson.Null) . snd) (Aeson.KeyMap.toList fields) of
+        [] -> Right []
+        [(name, value)] -> fieldsUnder (path <> [Aeson.Key.toText name]) value
+        several ->
+          Left
+            ( "The query's root field orders by several fields in one object ("
+                <> Text.intercalate ", " (Aeson.Key.toText . fst <$> several)
+                <> "), whose precedence GraphQL doesn't define: give each field its own object, in a list"
+            )
+      Aeson.String direction
+        | not (null path) ->
+            let field = Text.intercalate "." path
+             in case Text.toUpper direction of
+                  "ASC" -> Right [Pagination.PaginationField field Pagination.PaginationAsc]
+                  "DESC" -> Right [Pagination.PaginationField field Pagination.PaginationDesc]
+                  _ -> Left ("The query's root field orders by " <> field <> " " <> direction <> ", which the engine can't page by: only asc and desc are supported")
+      _ -> Left "The query's root field's order_by isn't a list of order objects"
 
 -- | A variable's value as the request sends it: 'GenericQuery.orderBy' becomes
 -- @$orderBy@.
-variableValue :: GenericQuery -> FieldName -> Maybe Aeson.Value
-variableValue genericQuery name = case (unpackName name, genericQuery.orderBy) of
+requestVariable :: GenericQuery -> FieldName -> Maybe Aeson.Value
+requestVariable genericQuery name = case (unpackName name, genericQuery.orderBy) of
   ("orderBy", Just orderBy) -> Just orderBy
   (key, _) -> case genericQuery.variables of
     Aeson.Object variables -> Aeson.KeyMap.lookup (Aeson.Key.fromText key) variables

@@ -66,10 +66,24 @@ separately; see [docs/releases.md](../docs/releases.md).
   (`httpGraphqlClient` for HTTP), an `ObjectStore`, a `ProgressStore` and
   `Limits`. It returns `Exported`, `NothingToExport`, or a `Retryable` or `Fatal`
   error. It refuses a query it can't page safely (a mutation, a fragment as the
-  root, a root without a non-empty `order_by`, `limit: $rowLimit` or
-  `$paginationCondition`, or with `offset` or `distinct_on`), and cancels and aborts its upload when it fails or is
-  cancelled. See [docs/engine.md](../docs/engine.md). New
+  root, a root without an `order_by` that starts with the pagination key,
+  `limit: $rowLimit` or `$paginationCondition`, or with `offset` or
+  `distinct_on`; Hasura's camelCase `orderBy` and `distinctOn` count too), and
+  cancels and aborts its upload when it fails or is cancelled. Each page's
+  cursor follows the root's own order, written in the query or passed in a
+  variable (with the query's default when the request leaves it out); an order
+  it can't follow (several fields in one object, or explicit placement of
+  nulls) is refused. See [docs/engine.md](../docs/engine.md). New
   dependencies: `http-client` and `http-types`.
+
+### Changed
+
+- `extractCursorValue` finds a pagination field inside inline fragments, and,
+  when the field is selected more than once, reads the first selection the row
+  has a value for (another can be skipped by `@skip` or `@include`). It
+  returned `CursorColumnMissing` for the first, and read only the first
+  selection for the second. `findResponsePaths` and `paginationFieldPath` are
+  exported.
 
 ## 0.1.0.0
 
