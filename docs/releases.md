@@ -33,6 +33,9 @@ pre-release reaches no deployment on its own, so it may try anything):
   their own database on their own schedule, so the image can arrive before the migration does.
 - New output behaviour is opt-in, with a default that reproduces today's file.
 
+[What Finance depends on](finance.md) lists what Finance, a deployment that follows `:latest`,
+sends, reads and configures.
+
 ## The `kronor` branch
 
 Kronor uses the `smart-csv` library from a long-lived `kronor` branch, pinned by commit, while the
