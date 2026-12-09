@@ -18,7 +18,7 @@ import RIO.ByteString.Lazy qualified as LByteString
 import RIO.List (headMaybe)
 import RIO.Set qualified as Set
 import SmartCsv.ColumnConfig qualified as ColumnConfig
-import SmartCsv.CsvFormat (CsvFormat (..), DecimalSeparator (..), defaultCsvFormat, escapeFormula)
+import SmartCsv.CsvFormat (CsvFormat (..), DecimalSeparator (..), NumberDetection (..), defaultCsvFormat, escapeFormula)
 import SmartCsv.ErrorHandling (ErrorAction (..), classifyCursorError, classifyHttpStatusError, classifyJsonDecodeError, classifyResponseError, classifyTokenClaimsError)
 import SmartCsv.Flatten (csvify, gatherSelectionNames)
 import SmartCsv.Notification (CompletionEmail (..), EnqueueMeta (..), defaultEnqueueMeta, mkCompletionEmail)
@@ -108,6 +108,10 @@ tests =
       testCase "csvify escapes text cells that start like a formula" testCsvifyEscapesFormulas,
       testCase "csvify never escapes cells that start with a number" testCsvifyEscapingSkipsNumbers,
       testCase "csvify escapes a string that isn't a number in a numeric column" testCsvifyEscapesNonNumberInNumericColumn,
+      testCase "csvify by heuristics leaves plain numbers unescaped in any column" testCsvifyHeuristicEscaping,
+      testCase "csvify by introspection escapes a number in a text column" testCsvifyIntrospectionEscapesNumberInTextColumn,
+      testCase "csvify by heuristics changes nothing without escaping" testCsvifyHeuristicsWithoutEscaping,
+      testCase "csvify by heuristics still reads a decimalPlaces column as a number" testCsvifyHeuristicsDecimalPlaces,
       testCase "csvify escapes a numeric column's number that starts with a tab" testCsvifyEscapesTabbedNumber,
       testCase "csvify escapes a list that starts with a number" testCsvifyEscapesListStartingWithNumber,
       testCase "csvify by default changes the decimal point of any string in a numeric column" testCsvifyDefaultNumericColumnString,
@@ -1052,6 +1056,54 @@ testCsvifyEscapingSkipsNumbers = do
         ("refunds", "-1"),
         ("approved", "True")
       ]
+
+-- | Without the schema, a string that reads as a plain number is left alone
+-- wherever it is, and keeps its decimal point; anything else is text.
+testCsvifyHeuristicEscaping :: IO ()
+testCsvifyHeuristicEscaping = do
+  let row =
+        Aeson.object
+          [ ("refund", Aeson.String "-500"),
+            ("rate", Aeson.String "-1.5"),
+            ("exponent", Aeson.String "-1e3"),
+            ("tabbed", Aeson.String "\t-5"),
+            ("spaced", Aeson.String "-5 "),
+            ("sum", Aeson.String "-1+1"),
+            ("formula", Aeson.String "=1+1"),
+            ("refunds", Aeson.toJSON [Aeson.String "-1"]),
+            ("several", Aeson.toJSON [Aeson.String "-1", Aeson.String "2"])
+          ]
+  csvifyByHeaderWith escaping {numberDetection = Heuristics} mempty "orders" row
+    @?= Map.fromList
+      [ ("refund", "-500"),
+        ("rate", "-1.5"),
+        ("exponent", "-1e3"),
+        ("tabbed", "'\t-5"),
+        ("spaced", "'-5 "),
+        ("sum", "'-1+1"),
+        ("formula", "'=1+1"),
+        ("refunds", "-1"),
+        ("several", "'-1, 2")
+      ]
+
+-- | Introspection knows which columns print numbers: elsewhere a number is text.
+testCsvifyIntrospectionEscapesNumberInTextColumn :: IO ()
+testCsvifyIntrospectionEscapesNumberInTextColumn =
+  csvifyByHeaderWith escaping mempty "orders" (Aeson.object [("reference", Aeson.String "-500")])
+    @?= Map.fromList [("reference", "'-500")]
+
+-- | Heuristics only matter for escaping: without it a string is written as it is.
+testCsvifyHeuristicsWithoutEscaping :: IO ()
+testCsvifyHeuristicsWithoutEscaping =
+  csvifyByHeaderWith defaultCsvFormat {numberDetection = Heuristics} mempty "orders" (Aeson.object [("rate", Aeson.String "-1.5"), ("memo", Aeson.String "=1")])
+    @?= Map.fromList [("rate", "-1.5"), ("memo", "=1")]
+
+-- | A column with decimalPlaces is a number column whatever the setting.
+testCsvifyHeuristicsDecimalPlaces :: IO ()
+testCsvifyHeuristicsDecimalPlaces = do
+  let config = Map.fromList [("fee", ColumnSettings (Just 2) Nothing Nothing False Nothing)]
+  csvifyByHeaderWith escaping {numberDetection = Heuristics} config "orders" (Aeson.object [("fee", Aeson.String "-1.5"), ("rate", Aeson.String "-1.5")])
+    @?= Map.fromList [("fee", "-1,50"), ("rate", "-1.5")]
 
 testCsvifyEscapesNonNumberInNumericColumn :: IO ()
 testCsvifyEscapesNonNumberInNumericColumn = do

@@ -21,7 +21,7 @@ import Data.Text qualified as Text
 import Data.Vector qualified
 import RIO
 import SmartCsv.ColumnConfig (ColumnConfig, ColumnKey, OutputColumn (..), outputColumns)
-import SmartCsv.CsvFormat (CsvFormat (..), escapeFormula, withDecimalSeparator)
+import SmartCsv.CsvFormat (CsvFormat (..), NumberDetection (..), escapeFormula, withDecimalSeparator)
 
 -- | A cell's text, and whether it starts with text rather than a number or a
 -- boolean (only text is escaped as a formula).
@@ -81,6 +81,12 @@ csvify csvFormat colConfig _ (Aeson.Object (Aeson.KeyMap.toMapText -> obj)) =
           | column.numeric,
             not csvFormat.escapeFormulas || isPlainNumber t ->
               Just (otherCell (Csv.toField (withSeparator (Text.unpack t))))
+          -- Without the schema, a plain number anywhere is left unescaped, as it
+          -- is: it may be text, so its decimal point stays.
+          | csvFormat.escapeFormulas,
+            csvFormat.numberDetection == Heuristics,
+            isPlainNumber t ->
+              Just (otherCell (Csv.toField t))
           | otherwise -> Just (textCell (Csv.toField t))
     renderLeaf column (Aeson.Number sc) = Just (otherCell (formatNumeric column sc))
     renderLeaf _ (Aeson.Bool b) = Just (otherCell (if b then "True" else "False"))
