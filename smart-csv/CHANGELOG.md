@@ -60,13 +60,21 @@ separately; see [docs/releases.md](../docs/releases.md).
   leading `'` so spreadsheets open it as text. A cell holding a single number is
   never escaped; a list joined from several items is text. Excel files need
   neither setting.
+- `numberDetection` in `CsvFormat`: how a number Hasura sends as a string is told
+  from text. `Introspection` (the default) reads the GraphQL schema for the
+  columns that print numbers; `Heuristics` takes any string that reads as a plain
+  number for one, for escaping only, and needs no schema query. `csvify` and the
+  functions built on it are unchanged unless `escapeFormulas` is on.
 - `SmartCsv.Export`, the export engine: `runExport` runs a query page by page,
   writes a CSV or Excel file and uploads it in parts while the next pages are
   fetched. The host supplies an `ExportHost`: a `GraphqlClient`
   (`httpGraphqlClient` for HTTP), an `ObjectStore`, a `ProgressStore` and
   `Limits`. It returns `Exported`, `NothingToExport`, or a `Retryable` or `Fatal`
-  error. It refuses a query it can't page safely (a mutation, a fragment as the
-  root, a root without an `order_by` that starts with the pagination key,
+  error. With `Introspection`, it reads the schema before the first page when
+  the file needs it (an Excel file, a decimal comma or escaped formulas), and
+  falls back to `Heuristics` when the schema can't be read. It refuses a
+  query it can't page safely (a mutation, a fragment as the root, a root
+  without an `order_by` that starts with the pagination key,
   `limit: $rowLimit` or `$paginationCondition`, or with `offset` or
   `distinct_on`; Hasura's camelCase `orderBy` and `distinctOn` count too), and
   cancels and aborts its upload when it fails or is cancelled. Each page's

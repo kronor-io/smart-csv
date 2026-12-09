@@ -12,10 +12,11 @@ import Network.HTTP.Client qualified as Http
 import RIO
 import RIO.List (find, lastMaybe)
 import RIO.Time (UTCTime (..), fromGregorian)
-import SmartCsv.CsvFormat (defaultCsvFormat)
+import SmartCsv.CsvFormat (CsvFormat (..), DecimalSeparator (..), NumberDetection (..), defaultCsvFormat)
 import SmartCsv.Export
 import SmartCsv.ExportFormat (ExportFormat (..))
 import SmartCsv.Query (GenericQuery (..))
+import SmartCsv.Schema (introspectionRequestBody)
 import Test.SmartCsv.Xlsx (ZipFile (..), readZip)
 import Test.Tasty (TestTree, testGroup)
 import Test.Tasty.HUnit (assertBool, assertFailure, testCase, (@?=))
@@ -68,7 +69,11 @@ tests =
       testCase "$paginationCondition may sit inside the root's where" testNestedPaginationCondition,
       testCase "an HTTP exception's headers stay out of the log and the error" testHttpExceptionLogged,
       testCase "the link is signed again after the upload completes" testLinkSignedAfterCompletion,
-      testCase "if signing again fails, the first link is returned" testFirstLinkFallback
+      testCase "if signing again fails, the first link is returned" testFirstLinkFallback,
+      testCase "escaping by heuristics sends no schema query and leaves plain numbers alone" testHeuristicEscaping,
+      testCase "escaping by introspection reads the schema first and leaves numeric columns' numbers alone" testIntrospectedEscaping,
+      testCase "when the schema can't be read, escaping falls back to heuristics" testSchemaFallback,
+      testCase "introspection sends no schema query for a CSV file with a decimal point and no escaping" testNoSchemaNeeded
     ]
 
 -- | What the fake host saw.  Parts are uploaded from several threads, so
@@ -264,9 +269,9 @@ requestWith orderBy variables queryText exportFormat =
             variables
           },
       columnConfig = mempty,
-      detectNumericColumns = False,
       exportFormat,
-      csvFormat = defaultCsvFormat,
+      -- Introspection would send a schema query before the pages.
+      csvFormat = defaultCsvFormat {numberDetection = Heuristics},
       objectKeyPrefix = "exports/"
     }
 
@@ -697,7 +702,7 @@ testThrowingLogger :: IO ()
 testThrowingLogger = do
   -- The schema request fails, so the export logs a warning and goes on.
   (_, host) <- newFakeHost (responses (Left 500 : threePages)) {loggerFails = True} limitsFor
-  outcome <- runExport host (request Csv) {detectNumericColumns = True}
+  outcome <- runExport host (request Csv) {csvFormat = defaultCsvFormat}
   fmap (fmap (.rowCount)) (exportedFile <$> outcome) @?= Right (Just 3)
   where
     exportedFile = \case
@@ -797,3 +802,67 @@ testCamelCaseArguments = do
   fatalBeforeAnyRequest
     (Text.replace "orderBy: $orderBy)" "orderBy: $orderBy, distinctOn: [NOTE])" camelCaseQuery)
     "The query's root field can't have a distinct_on (or distinctOn) argument: paging after the last row can export a group twice"
+
+-- | Notes a spreadsheet would read as numbers or as a formula, two pages.
+formulaPages :: [Either Int LByteString]
+formulaPages = [Right (page [(1, "-500"), (2, "=1+1")]), Right (page [(3, "-1.5")])]
+
+escapingWith :: NumberDetection -> ExportRequest
+escapingWith numberDetection = (request Csv) {csvFormat = defaultCsvFormat {escapeFormulas = True, numberDetection}}
+
+-- | The CSV file an export wrote, and the GraphQL requests it sent.
+exportedCsv :: Responses -> ExportRequest -> IO (Fake, Maybe LByteString, [LByteString])
+exportedCsv pages exportRequest = do
+  (fake, host) <- newFakeHost pages limitsFor
+  _ <- runExport host exportRequest
+  objects <- readIORef fake.objects
+  bodies <- readIORef fake.requests
+  pure (fake, Map.lookup "exports/payments.csv" objects, bodies)
+
+testHeuristicEscaping :: IO ()
+testHeuristicEscaping = do
+  (_, file, bodies) <- exportedCsv (responses formulaPages) (escapingWith Heuristics)
+  -- A plain number keeps its decimal point: it may be text.
+  file @?= Just "id,note\r\n1,-500\r\n2,'=1+1\r\n3,-1.5\r\n"
+  length bodies @?= 3
+  assertBool "no schema query" (introspectionRequestBody `notElem` bodies)
+
+testIntrospectedEscaping :: IO ()
+testIntrospectedEscaping = do
+  (_, file, bodies) <- exportedCsv (responses (Right noteIsNumeric : formulaPages)) (escapingWith Introspection)
+  file @?= Just "id,note\r\n1,-500\r\n2,'=1+1\r\n3,\"-1,5\"\r\n"
+  take 1 bodies @?= [introspectionRequestBody]
+  where
+    noteIsNumeric =
+      Aeson.encode
+        $ Aeson.object
+          [ "data"
+              .= Aeson.object
+                [ "__schema"
+                    .= Aeson.object
+                      [ "queryType" .= Aeson.object ["name" .= ("query_root" :: Text)],
+                        "types"
+                          .= [ objectType "query_root" [("payments", Aeson.object ["name" .= Aeson.Null, "ofType" .= Aeson.object ["name" .= ("payments" :: Text)]])],
+                               objectType "payments" [("id", named "Int"), ("note", named "numeric")]
+                             ]
+                      ]
+                ]
+          ]
+    objectType :: Text -> [(Text, Aeson.Value)] -> Aeson.Value
+    objectType name fields = Aeson.object ["name" .= name, "fields" .= [Aeson.object ["name" .= field, "type" .= fieldType] | (field, fieldType) <- fields]]
+    named :: Text -> Aeson.Value
+    named name = Aeson.object ["name" .= name]
+
+testSchemaFallback :: IO ()
+testSchemaFallback = do
+  (fake, file, bodies) <- exportedCsv (responses (Left 400 : formulaPages)) (escapingWith Introspection)
+  file @?= Just "id,note\r\n1,-500\r\n2,'=1+1\r\n3,-1.5\r\n"
+  take 1 bodies @?= [introspectionRequestBody]
+  eventuallyWarned fake ("Could not read the GraphQL schema" `Text.isPrefixOf`)
+
+testNoSchemaNeeded :: IO ()
+testNoSchemaNeeded = do
+  let decimalPoint = (request Csv) {csvFormat = defaultCsvFormat {decimalSeparator = DecimalPoint}}
+  (_, file, bodies) <- exportedCsv (responses threePages) decimalPoint
+  file @?= Just expectedCsv
+  length bodies @?= 3

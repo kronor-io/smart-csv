@@ -63,7 +63,7 @@ import RIO
 import RIO.Time (UTCTime)
 import RIO.Vector qualified as Vector
 import SmartCsv.ColumnConfig (ColumnConfig, ColumnKey, OutputColumn (..))
-import SmartCsv.CsvFormat (CsvFormat)
+import SmartCsv.CsvFormat (CsvFormat (..), DecimalSeparator (..), NumberDetection (..))
 import SmartCsv.ErrorHandling (ErrorAction (..))
 import SmartCsv.ErrorHandling qualified as ErrorHandling
 import SmartCsv.ExportFormat (ExportFormat (..))
@@ -79,10 +79,8 @@ import SmartCsv.Xlsx qualified as Xlsx
 data ExportRequest = ExportRequest
   { query :: GenericQuery,
     columnConfig :: ColumnConfig,
-    -- | Read the GraphQL schema first, to find the columns that print numbers,
-    -- so a number sent as a string still gets the file's decimal separator.
-    detectNumericColumns :: Bool,
     exportFormat :: ExportFormat,
+    -- | How cells are written.  An Excel file uses only its 'numberDetection'.
     csvFormat :: CsvFormat,
     -- | Where the file goes: the object key is this prefix, then the query's root
     -- field and the format's extension (@payments.csv@).  It must be unique to
@@ -391,11 +389,11 @@ export host request uploadRef pendingRef uploadedRef = do
       fileColumns = Pagination.inferColumns request.columnConfig rootSelection
       headers = Vector.fromList ((.header) <$> fileColumns)
       columnKeys = Vector.fromList ((.key) <$> fileColumns)
-  columnConfig <-
-    if request.detectNumericColumns
-      then markNumericColumns host request.columnConfig rootSelection
-      else pure request.columnConfig
-  writer <- liftIO (fileWriter limits request.exportFormat request.csvFormat columnConfig root headers columnKeys (length fileColumns))
+  (csvFormat, columnConfig) <-
+    if needsSchema request
+      then markNumericColumns host request.csvFormat request.columnConfig rootSelection
+      else pure (request.csvFormat, request.columnConfig)
+  writer <- liftIO (fileWriter limits request.exportFormat csvFormat columnConfig root headers columnKeys (length fileColumns))
 
   let fetchPage :: Maybe PaginationCursor -> m (Maybe FilePage)
       fetchPage mCursor = do
@@ -689,11 +687,23 @@ fetchResponsePage client limits root encodeRow paginationFields genericQuery mCu
     Right (Right (Left responseError)) -> failWithAction (ErrorHandling.classifyResponseError responseError)
     Right (Right (Right page)) -> pure page
 
+-- | Whether the file needs to know which columns print numbers, and the
+-- format says to ask the schema.  A CSV file with a decimal point and no
+-- escaping writes a number sent as a string the same as text.
+needsSchema :: ExportRequest -> Bool
+needsSchema request =
+  request.csvFormat.numberDetection == Introspection
+    && ( request.exportFormat == Xlsx
+           || request.csvFormat.decimalSeparator == DecimalComma
+           || request.csvFormat.escapeFormulas
+       )
+
 -- | Flag the columns that print a numeric scalar, read from the schema of the
 -- role that runs the query.  When the schema can't be read, the export goes on
--- without it, and numbers sent as strings keep their decimal point.
-markNumericColumns :: (MonadUnliftIO m) => ExportHost m -> ColumnConfig -> Selection RAW -> m ColumnConfig
-markNumericColumns host columnConfig rootSelection = do
+-- without it: numbers sent as strings keep their decimal point, and escaping
+-- tells them from text by 'Heuristics'.
+markNumericColumns :: (MonadUnliftIO m) => ExportHost m -> CsvFormat -> ColumnConfig -> Selection RAW -> m (CsvFormat, ColumnConfig)
+markNumericColumns host csvFormat columnConfig rootSelection = do
   response <- tryAny (postGraphql host.graphql Schema.introspectionRequestBody readWholeBody)
   let schema = case response of
         Left exception -> Left (Text.unpack (safeDiagnostic exception))
@@ -701,10 +711,10 @@ markNumericColumns host columnConfig rootSelection = do
         Right (Right body) -> Aeson.eitherDecodeStrict body >>= Schema.parseIntrospectionResponse
   case schema of
     Left err -> do
-      warn host ("Could not read the GraphQL schema, numbers sent as strings keep their decimal point: " <> Text.pack err)
-      pure columnConfig
+      warn host ("Could not read the GraphQL schema, numbers sent as strings keep their decimal point and are told from text by their shape: " <> Text.pack err)
+      pure (csvFormat {numberDetection = Heuristics}, columnConfig)
     Right schemaTypes ->
-      pure (Schema.markNumericColumns (Schema.numericColumns schemaTypes columnConfig rootSelection) columnConfig)
+      pure (csvFormat, Schema.markNumericColumns (Schema.numericColumns schemaTypes columnConfig rootSelection) columnConfig)
 
 readWholeBody :: IO ByteString -> IO ByteString
 readWholeBody readChunk = go []

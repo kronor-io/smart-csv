@@ -14,9 +14,25 @@ service it runs in. That service, the host, gives it an `ExportHost`:
 | `logWarning` | The host's log, never shown to the export's user: something that does not stop the export (the schema could not be read), the details of an exception from the host's own callbacks, an upload that could not be aborted. It is called from a thread of its own, so it can't fail or hold up an export, but it must return promptly: a call that never returns keeps its thread. An HTTP exception is logged with its URL (without the query string) and what went wrong, never its headers; keep secrets out of the messages of the host's own exceptions. |
 
 The `ExportRequest` says what to export: the query (`GenericQuery`), the column
-config, whether to read the schema for numeric columns, the format (`Csv` or
-`Xlsx`), the `CsvFormat` (decimal separator and formula escaping), and the
-object key's prefix. The file is named after the query's root field:
+config, the format (`Csv` or `Xlsx`), the `CsvFormat` (decimal separator,
+formula escaping, and how numbers sent as strings are found), and the object
+key's prefix.
+
+Hasura can send numbers as strings (`numeric`, and `bigint` with
+`HASURA_GRAPHQL_STRINGIFY_NUMERIC_TYPES`), so the format's `numberDetection`
+says how to tell them from text:
+
+- `Introspection` reads the GraphQL schema, as the export's role sees it, before
+  the first page, when the file needs it: an Excel file, a decimal comma, or
+  escaped formulas. A `numeric` or `float` column then gets the decimal
+  separator, Excel number cells, and no escaping of its numbers; elsewhere a
+  string is text, and a negative integer sent as a string is escaped. If the
+  schema can't be read (Hasura can refuse introspection for a role), the export
+  logs a warning and goes on as with `Heuristics`.
+- `Heuristics` sends no schema query. A string that reads as a plain number (no
+  spaces or line breaks) is left unescaped wherever it is, so `-500` stays
+  `-500`; it keeps its decimal point, and an Excel file stores it as text, since
+  text can look like a number too. The file is named after the query's root field:
 `<prefix>payments.csv`. The prefix must be unique to the export (the runner uses
 `smartPaymentCsv/<shard>/<csv id>/`): two exports with the same prefix and root
 write the same object, and the second replaces the file behind the first one's
