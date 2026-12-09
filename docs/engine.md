@@ -32,7 +32,11 @@ says how to tell them from text:
 - `Heuristics` sends no schema query. A string that reads as a plain number (no
   spaces or line breaks) is left unescaped wherever it is, so `-500` stays
   `-500`; it keeps its decimal point, and an Excel file stores it as text, since
-  text can look like a number too. The file is named after the query's root field:
+  text can look like a number too.
+
+A column with `decimalPlaces` in its config is a number column in both modes: a
+string there that reads as a number is cut to those decimal places, gets the
+decimal separator, and is a number cell in an Excel file. The file is named after the query's root field:
 `<prefix>payments.csv`. The prefix must be unique to the export (the runner uses
 `smartPaymentCsv/<shard>/<csv id>/`): two exports with the same prefix and root
 write the same object, and the second replaces the file behind the first one's

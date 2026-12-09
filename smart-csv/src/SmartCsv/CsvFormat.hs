@@ -51,6 +51,11 @@ data NumberDetection
     -- @-500@ stays @-500@.  It keeps its own decimal point, and an Excel file
     -- stores it as text, because text can look like a number too (a reference
     -- like @00123@ or @1.5@ must not change).
+    --
+    -- A column with @decimalPlaces@ in its config is a number column in both
+    -- modes: a string there that reads as a number is cut to those decimal
+    -- places, gets the decimal separator, is a number cell in an Excel file, and
+    -- is never escaped.
     Heuristics
   deriving stock (Bounded, Enum, Eq, Show)
 

@@ -111,6 +111,7 @@ tests =
       testCase "csvify by heuristics leaves plain numbers unescaped in any column" testCsvifyHeuristicEscaping,
       testCase "csvify by introspection escapes a number in a text column" testCsvifyIntrospectionEscapesNumberInTextColumn,
       testCase "csvify by heuristics changes nothing without escaping" testCsvifyHeuristicsWithoutEscaping,
+      testCase "csvify by heuristics still reads a decimalPlaces column as a number" testCsvifyHeuristicsDecimalPlaces,
       testCase "csvify escapes a numeric column's number that starts with a tab" testCsvifyEscapesTabbedNumber,
       testCase "csvify escapes a list that starts with a number" testCsvifyEscapesListStartingWithNumber,
       testCase "csvify by default changes the decimal point of any string in a numeric column" testCsvifyDefaultNumericColumnString,
@@ -1096,6 +1097,13 @@ testCsvifyHeuristicsWithoutEscaping :: IO ()
 testCsvifyHeuristicsWithoutEscaping =
   csvifyByHeaderWith defaultCsvFormat {numberDetection = Heuristics} mempty "orders" (Aeson.object [("rate", Aeson.String "-1.5"), ("memo", Aeson.String "=1")])
     @?= Map.fromList [("rate", "-1.5"), ("memo", "=1")]
+
+-- | A column with decimalPlaces is a number column whatever the setting.
+testCsvifyHeuristicsDecimalPlaces :: IO ()
+testCsvifyHeuristicsDecimalPlaces = do
+  let config = Map.fromList [("fee", ColumnSettings (Just 2) Nothing Nothing False Nothing)]
+  csvifyByHeaderWith escaping {numberDetection = Heuristics} config "orders" (Aeson.object [("fee", Aeson.String "-1.5"), ("rate", Aeson.String "-1.5")])
+    @?= Map.fromList [("fee", "-1,50"), ("rate", "-1.5")]
 
 testCsvifyEscapesNonNumberInNumericColumn :: IO ()
 testCsvifyEscapesNonNumberInNumericColumn = do
