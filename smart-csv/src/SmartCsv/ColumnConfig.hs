@@ -31,13 +31,17 @@ data ColumnSettings = ColumnSettings
     -- | Print the field as several columns, one per entry, in this order.  Each
     -- entry has its own 'header', 'dataPath' and 'decimalPlaces'; the field's own
     -- are not used.  An entry's own 'columns' is never set.
-    columns :: Maybe (NonEmpty ColumnSettings)
+    columns :: Maybe (NonEmpty ColumnSettings),
+    -- | Leave the field out of the file.  It is still selected, so the cursor can
+    -- page on it: a tie-breaker the file's reader never asked for, for example.
+    -- The field's other settings are not used.  An entry of 'columns' never sets it.
+    omit :: Bool
   }
   deriving stock (Eq, Show)
 
 -- | Settings that change nothing: the field's name as header, its value as is.
 defaultColumnSettings :: ColumnSettings
-defaultColumnSettings = ColumnSettings Nothing Nothing Nothing False Nothing
+defaultColumnSettings = ColumnSettings Nothing Nothing Nothing False Nothing False
 
 -- | Which column of the file a cell belongs to: the selected field (or alias),
 -- and for a field with 'columns' the entry's position.  Unlike a header it is
@@ -46,8 +50,8 @@ defaultColumnSettings = ColumnSettings Nothing Nothing Nothing False Nothing
 data ColumnKey = ColumnKey Text (Maybe Int)
   deriving stock (Eq, Ord, Show)
 
--- | One column of the file.  A selected field gives one, or one per entry of its
--- 'columns'.
+-- | One column of the file.  A selected field gives one, one per entry of its
+-- 'columns', or none if it is omitted.
 data OutputColumn = OutputColumn
   { key :: ColumnKey,
     -- | The selected field (or alias) the column's value comes from.
@@ -59,13 +63,15 @@ data OutputColumn = OutputColumn
   }
   deriving stock (Eq, Show)
 
--- | The columns a selected field prints, in file order.  An entry of 'columns'
--- without a header is headed by the field and its data path, @customer.email@.
-outputColumns :: ColumnConfig -> Text -> NonEmpty OutputColumn
+-- | The columns a selected field prints, in file order: none if it is omitted.
+-- An entry of 'columns' without a header is headed by the field and its data
+-- path, @customer.email@.
+outputColumns :: ColumnConfig -> Text -> [OutputColumn]
 outputColumns colConfig columnId =
   case Map.lookup columnId colConfig of
-    Just ColumnSettings {columns = Just entries} -> NonEmpty.zipWith entryColumn (0 :| [1 ..]) entries
-    mSettings -> pure (fieldColumn (fromMaybe defaultColumnSettings mSettings))
+    Just ColumnSettings {omit = True} -> []
+    Just ColumnSettings {columns = Just entries} -> toList (NonEmpty.zipWith entryColumn (0 :| [1 ..]) entries)
+    mSettings -> [fieldColumn (fromMaybe defaultColumnSettings mSettings)]
   where
     fieldColumn settings =
       OutputColumn
@@ -90,7 +96,9 @@ outputColumns colConfig columnId =
 -- | Parse a JSONB value into a column config map.
 -- Each entry is keyed by the external column id / GraphQL alias.
 -- Returns an empty map (pass-through) for non-object input.  An entry that does
--- not parse is left out, so its field prints as if it had no entry.
+-- not parse is left out, so its field prints as if it had no entry.  So is an
+-- entry with @"omit": true@ and any other setting, rather than one of them
+-- silently winning.
 parseColumnConfig :: Aeson.Value -> ColumnConfig
 parseColumnConfig (Aeson.Object obj) =
   Map.fromList $ mapMaybe parseEntry (Aeson.KeyMap.toList obj)
@@ -102,8 +110,14 @@ parseColumnConfig (Aeson.Object obj) =
     -- read: one that does not parse cannot drop the entries.
     parseSettings =
       Aeson.withObject "ColumnSettings" $ \settings -> do
+        omit <- settings Aeson..:? "omit" Aeson..!= False
         mEntries <- settings Aeson..:? "columns"
         case mEntries of
+          _
+            | omit ->
+                if any (`Aeson.KeyMap.member` settings) ["columns", "header", "dataPath", "decimalPlaces"]
+                  then fail "an omitted field prints nothing, so it takes no other setting"
+                  else pure defaultColumnSettings {omit = True}
           Nothing -> parseOwnSettings settings
           Just [] -> fail "columns must list at least one column"
           Just (entry : rest) -> do
@@ -117,6 +131,7 @@ parseColumnConfig (Aeson.Object obj) =
         <*> settings Aeson..:? "dataPath"
         <*> pure False
         <*> pure Nothing
+        <*> pure False
 parseColumnConfig _ = Map.empty
 
 splitDataPath :: Maybe Text -> [Text]

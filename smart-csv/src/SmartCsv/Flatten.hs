@@ -128,7 +128,7 @@ csvify csvFormat colConfig _ (Aeson.Object (Aeson.KeyMap.toMapText -> obj)) =
     extractColumns :: (Text, Aeson.Value) -> [Map ColumnKey Csv.Field]
     extractColumns (columnId, value) =
       [ Map.singleton column.key (cellField rendered)
-      | column <- toList (outputColumns colConfig columnId),
+      | column <- outputColumns colConfig columnId,
         Just rendered <- [renderValue column value]
       ]
 csvify _ _ _ v = error ("csvify: expected a JSON object, but received: " <> show v)

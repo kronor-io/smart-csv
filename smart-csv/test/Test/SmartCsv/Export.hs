@@ -12,6 +12,7 @@ import Network.HTTP.Client qualified as Http
 import RIO
 import RIO.List (find, lastMaybe)
 import RIO.Time (UTCTime (..), fromGregorian)
+import SmartCsv.ColumnConfig (ColumnSettings (..), defaultColumnSettings)
 import SmartCsv.CsvFormat (CsvFormat (..), DecimalSeparator (..), NumberDetection (..), defaultCsvFormat)
 import SmartCsv.Export
 import SmartCsv.ExportFormat (ExportFormat (..))
@@ -73,7 +74,11 @@ tests =
       testCase "escaping by heuristics sends no schema query and leaves plain numbers alone" testHeuristicEscaping,
       testCase "escaping by introspection reads the schema first and leaves numeric columns' numbers alone" testIntrospectedEscaping,
       testCase "when the schema can't be read, escaping falls back to heuristics" testSchemaFallback,
-      testCase "introspection sends no schema query for a CSV file with a decimal point and no escaping" testNoSchemaNeeded
+      testCase "introspection sends no schema query for a CSV file with a decimal point and no escaping" testNoSchemaNeeded,
+      testCase "an omitted tie-breaker pages a CSV file past tied rows without printing it" (testOmittedTieBreaker Csv),
+      testCase "an omitted tie-breaker pages an Excel file past tied rows without printing it" (testOmittedTieBreaker Xlsx),
+      testCase "a config omitting every selected field is fatal before any request" testEverythingOmitted,
+      testCase "omitting a field of a query whose root selects fragments is fatal before any request" testOmitWithFragments
     ]
 
 -- | What the fake host saw.  Parts are uploaded from several threads, so
@@ -866,3 +871,70 @@ testNoSchemaNeeded = do
   (_, file, bodies) <- exportedCsv (responses threePages) decimalPoint
   file @?= Just expectedCsv
   length bodies @?= 3
+
+-- | Rows ordered by note, then by an id the file leaves out.  Notes repeat, so
+-- only the id tells the second page where to start.
+omittedTieBreaker :: ExportFormat -> ExportRequest
+omittedTieBreaker exportFormat =
+  let base = requestOrderedBy (Just (Aeson.toJSON [Aeson.object ["note" .= ("asc" :: Text)], Aeson.object ["id" .= ("asc" :: Text)]])) paymentsQuery exportFormat
+   in base
+        { query = base.query {paginationKey = Just "note"},
+          columnConfig = Map.fromList [("id", defaultColumnSettings {omit = True})]
+        }
+
+testOmittedTieBreaker :: ExportFormat -> IO ()
+testOmittedTieBreaker exportFormat = do
+  (fake, host) <- newFakeHost (responses [Right (page [(1, "a"), (2, "b")]), Right (page [(3, "b")])]) limitsFor
+  outcome <- runExport host (omittedTieBreaker exportFormat)
+  either (assertFailure . show) (const (pure ())) outcome
+  bodies <- readIORef fake.requests
+  case bodies of
+    _ : secondBody : _ ->
+      variable "paginationCondition" secondBody
+        @?= Just
+          ( Aeson.object
+              [ "_or"
+                  .= [ Aeson.object ["note" .= Aeson.object ["_gt" .= ("b" :: Text)]],
+                       Aeson.object
+                         [ "_and"
+                             .= [ Aeson.object ["note" .= Aeson.object ["_eq" .= ("b" :: Text)]],
+                                  Aeson.object ["id" .= Aeson.object ["_gt" .= ("2" :: Text)]]
+                                ]
+                         ]
+                     ]
+              ]
+          )
+    _ -> assertFailure ("expected a second request, got " <> show (length bodies))
+  objects <- readIORef fake.objects
+  case exportFormat of
+    Csv -> Map.lookup "exports/payments.csv" objects @?= Just "note\r\na\r\nb\r\nb\r\n"
+    Xlsx -> case Map.lookup "exports/payments.xlsx" objects >>= either (const Nothing) Just . readZip . LByteString.toStrict of
+      Nothing -> assertFailure "no readable file uploaded"
+      Just entries -> case find (\entry -> entry.name == "xl/worksheets/sheet1.xml") entries of
+        Nothing -> assertFailure "no sheet in the archive"
+        Just sheet -> do
+          let sheetText = decodeUtf8Lenient (LByteString.toStrict sheet.contents)
+          assertBool "the sheet is headed by note" (">note<" `Text.isInfixOf` sheetText)
+          assertBool "the sheet has no id column" (not (">id<" `Text.isInfixOf` sheetText))
+          Text.count "<row" sheetText @?= 4
+
+testEverythingOmitted :: IO ()
+testEverythingOmitted = do
+  (fake, host) <- newFakeHost (responses threePages) limitsFor
+  let omitted = defaultColumnSettings {omit = True}
+  outcome <- runExport host (request Csv) {columnConfig = Map.fromList [("id", omitted), ("note", omitted)]}
+  outcome @?= Left (Fatal "The column config omits every field the query selects, so the file would have no columns")
+  readIORef fake.requests >>= (@?= 0) . length
+
+testOmitWithFragments :: IO ()
+testOmitWithFragments =
+  for_
+    [ Text.replace "{ id note }" "{ id ... on payments { label: note } }" paymentsQuery,
+      Text.replace "{ id note }" "{ id ...Label }" paymentsQuery <> " fragment Label on payments { label: note }",
+      Text.replace "{ id note }" "{ note ... on payments { id amount } }" paymentsQuery
+    ]
+    \queryText -> do
+    (fake, host) <- newFakeHost (responses threePages) limitsFor
+    outcome <- runExport host (requestFor queryText Csv) {columnConfig = Map.fromList [("id", defaultColumnSettings {omit = True})]}
+    outcome @?= Left (Fatal "The column config omits id, but the query's root selects fragments, whose fields print no column: omit works only on a query without fragments at its root")
+    readIORef fake.requests >>= (@?= 0) . length

@@ -133,6 +133,7 @@ generateCSV payload = do
             fileColumns = SmartCsv.inferColumns resolvedColumnConfig inferredRootField
             fileHeaders = Vector.fromList ((.header) <$> fileColumns)
             fileColumnKeys = Vector.fromList ((.key) <$> fileColumns)
+        either (Job.giveupS logSource . display) pure (SmartCsv.checkColumnConfig resolvedColumnConfig inferredRootField)
         authToken <- genTokenFromClaims tokenClaims
         httpManager <- liftIO $ Http.newManager Http.Tls.tlsManagerSettings
         columnConfig <-

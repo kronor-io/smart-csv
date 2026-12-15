@@ -7,6 +7,7 @@ module SmartCsv.Pagination
     extractCursorValue,
     findResponsePaths,
     paginationFieldPath,
+    checkColumnConfig,
     inferColumns,
     inferHeaders,
     parseOrderByFields,
@@ -24,7 +25,7 @@ import Data.Morpheus.Types.Internal.AST (Fragment (..), RAW, Selection (..), Sel
 import Data.Scientific (FPFormat (Fixed), floatingOrInteger, formatScientific)
 import RIO
 import RIO.Text qualified as Text
-import SmartCsv.ColumnConfig (ColumnConfig, OutputColumn (..), outputColumns)
+import SmartCsv.ColumnConfig (ColumnConfig, ColumnSettings (..), OutputColumn (..), outputColumns)
 import SmartCsv.Flatten (gatherSelectionNames, selectionOutputName)
 
 data CursorError
@@ -47,13 +48,56 @@ newtype PaginationCursor = PaginationCursor
   deriving stock (Eq, Show)
 
 -- | The file's columns, in query order: each selected field's, one or one per
--- entry of its config's @columns@.
+-- entry of its config's @columns@, or none if its config omits it.
 inferColumns :: ColumnConfig -> Selection RAW -> [OutputColumn]
 inferColumns colConfig rootSelection =
   [ column
   | columnId <- gatherSelectionNames rootSelection,
-    column <- toList (outputColumns colConfig columnId)
+    column <- outputColumns colConfig columnId
   ]
+
+-- | Refuse a config that omits a field the query may select when the root
+-- selects fragments: their fields print no column, so leaving out the others
+-- could leave a file without the columns it was meant to have, or none.  A field
+-- counts if it is selected at the root or in an inline fragment there; with a
+-- named fragment spread at the root, whose fields the selection doesn't hold,
+-- any omitted field does.  Fragments below the root are fine.
+--
+-- Then refuse a config that omits every field the root selects, since the file
+-- would have no columns.  A query without columns for another reason, such as
+-- a root selecting only fragments, is left as it was.
+checkColumnConfig :: ColumnConfig -> Selection RAW -> Either Text ()
+checkColumnConfig colConfig rootSelection = do
+  unless (null fragments || null omittedHere)
+    $ Left ("The column config omits " <> Text.intercalate ", " omittedHere <> ", but the query's root selects fragments, whose fields print no column: omit works only on a query without fragments at its root")
+  when (any omits (gatherSelectionNames rootSelection) && null (inferColumns colConfig rootSelection))
+    $ Left "The column config omits every field the query selects, so the file would have no columns"
+  where
+    rootChildren = case rootSelection of
+      Selection {selectionContent = SelectionSet selections} -> toList selections
+      _ -> []
+    topLevel = [selectionOutputName field | field@Selection {} <- rootChildren]
+    fragments = filter (not . isField) rootChildren
+    omits columnId = case Map.lookup columnId colConfig of
+      Just ColumnSettings {omit = True} -> True
+      _ -> False
+    omittedHere
+      | any hasSpread fragments = [columnId | (columnId, ColumnSettings {omit = True}) <- Map.toList colConfig]
+      | otherwise = filter omits (nubOrd (topLevel <> concatMap inlineNames fragments))
+
+    isField = \case
+      Selection {} -> True
+      _ -> False
+    inlineNames = \case
+      InlineFragment Fragment {fragmentSelection} -> concatMap fieldNames (toList fragmentSelection)
+      _ -> []
+    fieldNames = \case
+      field@Selection {} -> [selectionOutputName field]
+      other -> inlineNames other
+    hasSpread = \case
+      Spread {} -> True
+      InlineFragment Fragment {fragmentSelection} -> any hasSpread (toList fragmentSelection)
+      Selection {} -> False
 
 -- | The headers of 'inferColumns'.  Two columns can share a header.
 inferHeaders :: ColumnConfig -> Selection RAW -> [Text]

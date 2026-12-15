@@ -78,7 +78,7 @@ xlsxify colConfig (Aeson.Object obj) =
   where
     extractColumns (key, value) =
       [ (column.key, cell)
-      | column <- toList (outputColumns colConfig (Aeson.Key.toText key)),
+      | column <- outputColumns colConfig (Aeson.Key.toText key),
         Just cell <- [renderValue column value]
       ]
 
@@ -201,7 +201,7 @@ mkXlsxStyles colConfig =
     decimalsUsed = Set.toAscList (Set.fromList (filter (<= excelMaxDecimalPlaces) (mapMaybe (fmap (max 0)) columnDecimals)))
     -- The decimal places of the columns the config's fields print: a field's own,
     -- or those of the entries of its @columns@.
-    columnDecimals = [column.decimalPlaces | columnId <- Map.keys colConfig, column <- toList (outputColumns colConfig columnId)]
+    columnDecimals = [column.decimalPlaces | columnId <- Map.keys colConfig, column <- outputColumns colConfig columnId]
     formats = zip [164 :: Int ..] decimalsUsed
     formatCode decimals = "#,##0" <> (if decimals == 0 then "" else "." <> Builder.string7 (replicate decimals '0'))
     xml =

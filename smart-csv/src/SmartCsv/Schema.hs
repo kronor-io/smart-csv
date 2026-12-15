@@ -82,7 +82,7 @@ numericColumns schema colConfig rootSelection =
       Set.fromList
         [ output.key
         | column@Selection {} <- toList columns,
-          output <- toList (outputColumns colConfig (selectionOutputName column)),
+          output <- outputColumns colConfig (selectionOutputName column),
           Just leafType <- [leafTypeOf output.dataPath rowType column],
           leafType `Set.member` numericScalars
         ]
@@ -132,5 +132,5 @@ markNumericColumns numeric colConfig =
 
     -- Built field by field: OutputColumn has a 'numeric' field too, which makes a
     -- record update ambiguous.
-    setNumeric (ColumnSettings decimals header dataPath _ columns) =
-      ColumnSettings decimals header dataPath True columns
+    setNumeric (ColumnSettings decimals header dataPath _ columns omit) =
+      ColumnSettings decimals header dataPath True columns omit
