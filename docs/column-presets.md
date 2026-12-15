@@ -23,6 +23,8 @@ A column config is a JSON object where:
     of objects, each with its own `header`, `dataPath` and `decimalPlaces`, written in
     list order where the field is selected. See [Several columns from one
     field](#several-columns-from-one-field).
+  - `omit` — `true` leaves the field out of the file. It is still selected, so
+    the export can page on it. See [Leaving a field out](#leaving-a-field-out).
 
 Fields not mentioned in the config are included with their raw field name as the
 header.
@@ -107,6 +109,29 @@ columns in that order, where `customer` is in the query.
 - An empty `columns` list makes the whole entry invalid, so the field prints as if
   it had no config.
 - `detectNumericColumns` checks each entry on its own.
+
+### Leaving a field out
+
+Every selected field prints a column, but a query sometimes selects a field only
+to page on it. Ordered by `createdAt` alone, rows that share the last
+`createdAt` of a page would be skipped, so the query orders by a unique field
+after it, such as `id`, and must select it too. To page on `id` without printing
+it:
+
+```json
+{
+  "id": { "omit": true }
+}
+```
+
+- The field is still selected and still read for the cursor, so rows that share
+  a `createdAt` across a page boundary each appear once. Only its column is left
+  out, in CSV and in Excel.
+- An omitted field takes no other setting. An entry with `"omit": true` and a
+  `header`, `dataPath`, `decimalPlaces` or `columns` is invalid, so the field
+  prints as if it had no config, rather than one setting silently winning.
+- A config that omits every selected field is refused before the export starts:
+  the file would have no columns.
 
 ## Inline Config
 
@@ -206,6 +231,7 @@ ORDER BY name;
   config. The resulting CSV headers show the raw selected field names.
 - Use `dataPath` when the selected field returns an object or array and there
   is more than one possible nested value you might want in the CSV.
-- The pagination key field (e.g. `createdAt`) is used internally for
-  cursor-based pagination. If you suppress it via column config, pagination will
-  break. Keep it in the output or at least don't map it to `null`.
+- The cursor is read from each page's last row as the response has it, not from
+  the file's columns, so a column config never breaks pagination: the pagination
+  key and any tie-breaker can be renamed, split into `columns` or omitted. They
+  must stay selected in the query.

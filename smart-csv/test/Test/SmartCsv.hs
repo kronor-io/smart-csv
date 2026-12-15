@@ -22,7 +22,7 @@ import SmartCsv.CsvFormat (CsvFormat (..), DecimalSeparator (..), NumberDetectio
 import SmartCsv.ErrorHandling (ErrorAction (..), classifyCursorError, classifyHttpStatusError, classifyJsonDecodeError, classifyResponseError, classifyTokenClaimsError)
 import SmartCsv.Flatten (csvify, gatherSelectionNames)
 import SmartCsv.Notification (CompletionEmail (..), EnqueueMeta (..), defaultEnqueueMeta, mkCompletionEmail)
-import SmartCsv.Pagination (CursorError (..), PaginationCursor (..), PaginationDirection (..), PaginationField (..), extractCursorValue, inferColumns, inferHeaders)
+import SmartCsv.Pagination (CursorError (..), PaginationCursor (..), PaginationDirection (..), PaginationField (..), checkHasColumns, extractCursorValue, inferColumns, inferHeaders)
 import SmartCsv.Query (DecodedResponsePage (..), GenericQuery (..), ResponseError (..), buildRequestBody, csvRowBytes, decodeResponseChunk, decodeResponsePage, decodeResponseRows, decodedResponsePageBytes, resolvePaginationFields, resolvePaginationKey)
 import SmartCsv.Schema (SchemaTypes (..), introspectionRequestBody, markNumericColumns, numericColumns, parseIntrospectionResponse)
 import SmartCsv.TokenClaims (HasuraRoleError (..), ParsedTokenClaims (..), TokenClaimsError (..), parseTokenClaims, selectHasuraRole)
@@ -99,6 +99,8 @@ tests =
       testCase "csvify uses comma decimals for a numeric column sent as a string" testCsvifyNumericStringColumn,
       testCase "parseColumnConfig reads the entries of columns and ignores the field's own settings" testParseColumnConfigColumns,
       testCase "parseColumnConfig leaves out an entry whose columns is empty" testParseColumnConfigEmptyColumns,
+      testCase "parseColumnConfig reads omit" testParseColumnConfigOmit,
+      testCase "parseColumnConfig leaves out an omitted entry with another setting" testParseColumnConfigOmitWithSettings,
       testCase "csvify prints a field with columns as one column per entry" testCsvifyColumns,
       testCase "csvify prints each entry of columns like a column of its own" testCsvifyColumnsLikeOwnColumns,
       testCase "csvify applies columns to every element of an array" testCsvifyColumnsArray,
@@ -129,6 +131,8 @@ tests =
       testCase "inferHeaders puts the entries of columns in the field's place" testInferHeadersColumns,
       testCase "extractCursorValue returns error when pagination field is not selected" testExtractCursorMissingSelection,
       testCase "extractCursorValue reads the cursor whatever columns the file prints" testExtractCursorIgnoresColumns,
+      testCase "an omitted field prints no column, and the cursor still reads it" testOmittedField,
+      testCase "checkHasColumns refuses a file without columns" testCheckHasColumns,
       testCase "decodeResponseRows with empty config uses alias ids" testDecodeResponseRowsPassThrough,
       Test.SmartCsv.Xlsx.tests,
       Test.SmartCsv.Export.tests
@@ -664,17 +668,17 @@ parseRootSelection q =
 columnConfig :: ColumnConfig
 columnConfig =
   Map.fromList
-    [ ("payment_request_id", ColumnSettings Nothing (Just "Payment Request ID") Nothing False Nothing),
-      ("transaction_id", ColumnSettings Nothing (Just "Transaction ID") Nothing False Nothing),
-      ("merchant_id", ColumnSettings Nothing (Just "Merchant ID") Nothing False Nothing),
-      ("placed_at", ColumnSettings Nothing (Just "Placed At") Nothing False Nothing),
-      ("reference", ColumnSettings Nothing (Just "Reference") Nothing False Nothing),
-      ("payment_method", ColumnSettings Nothing (Just "Payment Method") Nothing False Nothing),
-      ("attempts", ColumnSettings Nothing (Just "Card Type") (Just "payment.cardType") False Nothing),
-      ("customer", ColumnSettings Nothing (Just "Customer Email") (Just "profile.email") False Nothing),
-      ("latest_status", ColumnSettings Nothing (Just "Latest Status") Nothing False Nothing),
-      ("currency", ColumnSettings Nothing (Just "Currency") Nothing False Nothing),
-      ("amount", ColumnSettings Nothing (Just "Amount") Nothing False Nothing)
+    [ ("payment_request_id", ColumnSettings Nothing (Just "Payment Request ID") Nothing False Nothing False),
+      ("transaction_id", ColumnSettings Nothing (Just "Transaction ID") Nothing False Nothing False),
+      ("merchant_id", ColumnSettings Nothing (Just "Merchant ID") Nothing False Nothing False),
+      ("placed_at", ColumnSettings Nothing (Just "Placed At") Nothing False Nothing False),
+      ("reference", ColumnSettings Nothing (Just "Reference") Nothing False Nothing False),
+      ("payment_method", ColumnSettings Nothing (Just "Payment Method") Nothing False Nothing False),
+      ("attempts", ColumnSettings Nothing (Just "Card Type") (Just "payment.cardType") False Nothing False),
+      ("customer", ColumnSettings Nothing (Just "Customer Email") (Just "profile.email") False Nothing False),
+      ("latest_status", ColumnSettings Nothing (Just "Latest Status") Nothing False Nothing False),
+      ("currency", ColumnSettings Nothing (Just "Currency") Nothing False Nothing False),
+      ("amount", ColumnSettings Nothing (Just "Amount") Nothing False Nothing False)
     ]
 
 gqlQueryText :: Text
@@ -848,10 +852,35 @@ testParseColumnConfig = do
           ]
   parseColumnConfig json
     @?= Map.fromList
-      [ ("field_a", ColumnSettings (Just 3) (Just "Column A") (Just "customer.email") False Nothing),
-        ("field_b", ColumnSettings Nothing Nothing Nothing False Nothing)
+      [ ("field_a", ColumnSettings (Just 3) (Just "Column A") (Just "customer.email") False Nothing False),
+        ("field_b", ColumnSettings Nothing Nothing Nothing False Nothing False)
       ]
   parseColumnConfig Aeson.Null @?= Map.empty
+
+testParseColumnConfigOmit :: IO ()
+testParseColumnConfigOmit =
+  parseColumnConfig
+    ( Aeson.object
+        [ ("id", Aeson.object [("omit", Aeson.Bool True)]),
+          ("note", Aeson.object [("omit", Aeson.Bool False), ("header", Aeson.String "Note")])
+        ]
+    )
+    @?= Map.fromList
+      [ ("id", defaultColumnSettings {omit = True}),
+        ("note", defaultColumnSettings {header = Just "Note"})
+      ]
+
+-- Refused rather than one of them silently winning: the field prints as if it
+-- had no entry.
+testParseColumnConfigOmitWithSettings :: IO ()
+testParseColumnConfigOmitWithSettings =
+  parseColumnConfig
+    ( Aeson.object
+        [ ("id", Aeson.object [("omit", Aeson.Bool True), ("header", Aeson.String "Id")]),
+          ("customer", Aeson.object [("omit", Aeson.Bool True), ("columns", Aeson.toJSON [Aeson.object [("dataPath", Aeson.String "email")]])])
+        ]
+    )
+    @?= Map.empty
 
 testCsvifyPassThrough :: IO ()
 testCsvifyPassThrough = do
@@ -878,8 +907,8 @@ testCsvifyArrayValues :: IO ()
 testCsvifyArrayValues = do
   let config =
         Map.fromList
-          [ ("amounts", ColumnSettings (Just 1) (Just "Amounts") Nothing False Nothing),
-            ("attempts", ColumnSettings Nothing (Just "Card Types") (Just "payment.cardType") False Nothing)
+          [ ("amounts", ColumnSettings (Just 1) (Just "Amounts") Nothing False Nothing False),
+            ("attempts", ColumnSettings Nothing (Just "Card Types") (Just "payment.cardType") False Nothing False)
           ]
       row =
         Aeson.object
@@ -901,8 +930,8 @@ testCsvifyArrayIgnoresNulls :: IO ()
 testCsvifyArrayIgnoresNulls = do
   let config =
         Map.fromList
-          [ ("amounts", ColumnSettings (Just 1) (Just "Amounts") Nothing False Nothing),
-            ("attempts", ColumnSettings Nothing (Just "Card Types") (Just "payment.cardType") False Nothing)
+          [ ("amounts", ColumnSettings (Just 1) (Just "Amounts") Nothing False Nothing False),
+            ("attempts", ColumnSettings Nothing (Just "Card Types") (Just "payment.cardType") False Nothing False)
           ]
       row =
         Aeson.object
@@ -926,7 +955,7 @@ testCsvifyArrayObjectNullFields :: IO ()
 testCsvifyArrayObjectNullFields = do
   let config =
         Map.fromList
-          [("attempts", ColumnSettings Nothing (Just "Card Types") (Just "payment.cardType") False Nothing)]
+          [("attempts", ColumnSettings Nothing (Just "Card Types") (Just "payment.cardType") False Nothing False)]
       row =
         Aeson.object
           [ ( "attempts",
@@ -946,8 +975,8 @@ testCsvifyCustomDecimalPlaces :: IO ()
 testCsvifyCustomDecimalPlaces = do
   let config =
         Map.fromList
-          [ ("amount", ColumnSettings (Just 3) (Just "Amount") Nothing False Nothing),
-            ("exchange_rate", ColumnSettings (Just 4) (Just "Rate") Nothing False Nothing)
+          [ ("amount", ColumnSettings (Just 3) (Just "Amount") Nothing False Nothing False),
+            ("exchange_rate", ColumnSettings (Just 4) (Just "Rate") Nothing False Nothing False)
           ]
       row =
         Aeson.object
@@ -973,9 +1002,9 @@ testCsvifyDecimalPoint :: IO ()
 testCsvifyDecimalPoint = do
   let config =
         Map.fromList
-          [ ("amount", ColumnSettings (Just 3) Nothing Nothing False Nothing),
-            ("rate", ColumnSettings (Just 4) Nothing Nothing False Nothing),
-            ("balance", ColumnSettings Nothing Nothing Nothing True Nothing)
+          [ ("amount", ColumnSettings (Just 3) Nothing Nothing False Nothing False),
+            ("rate", ColumnSettings (Just 4) Nothing Nothing False Nothing False),
+            ("balance", ColumnSettings Nothing Nothing Nothing True Nothing False)
           ]
       row =
         Aeson.object
@@ -1037,8 +1066,8 @@ testCsvifyEscapingSkipsNumbers :: IO ()
 testCsvifyEscapingSkipsNumbers = do
   let config =
         Map.fromList
-          [ ("balance", ColumnSettings Nothing Nothing Nothing True Nothing),
-            ("fee", ColumnSettings (Just 2) Nothing Nothing False Nothing)
+          [ ("balance", ColumnSettings Nothing Nothing Nothing True Nothing False),
+            ("fee", ColumnSettings (Just 2) Nothing Nothing False Nothing False)
           ]
       row =
         Aeson.object
@@ -1101,19 +1130,19 @@ testCsvifyHeuristicsWithoutEscaping =
 -- | A column with decimalPlaces is a number column whatever the setting.
 testCsvifyHeuristicsDecimalPlaces :: IO ()
 testCsvifyHeuristicsDecimalPlaces = do
-  let config = Map.fromList [("fee", ColumnSettings (Just 2) Nothing Nothing False Nothing)]
+  let config = Map.fromList [("fee", ColumnSettings (Just 2) Nothing Nothing False Nothing False)]
   csvifyByHeaderWith escaping {numberDetection = Heuristics} config "orders" (Aeson.object [("fee", Aeson.String "-1.5"), ("rate", Aeson.String "-1.5")])
     @?= Map.fromList [("fee", "-1,50"), ("rate", "-1.5")]
 
 testCsvifyEscapesNonNumberInNumericColumn :: IO ()
 testCsvifyEscapesNonNumberInNumericColumn = do
-  let config = Map.fromList [("balance", ColumnSettings Nothing Nothing Nothing True Nothing)]
+  let config = Map.fromList [("balance", ColumnSettings Nothing Nothing Nothing True Nothing False)]
   csvifyByHeaderWith escaping config "orders" (Aeson.object [("balance", Aeson.String "=1.5+1")])
     @?= Map.fromList [("balance", "'=1.5+1")]
 
 testCsvifyEscapesTabbedNumber :: IO ()
 testCsvifyEscapesTabbedNumber = do
-  let config = Map.fromList [("balance", ColumnSettings Nothing Nothing Nothing True Nothing)]
+  let config = Map.fromList [("balance", ColumnSettings Nothing Nothing Nothing True Nothing False)]
   csvifyByHeaderWith escaping config "orders" (Aeson.object [("balance", Aeson.String "\t5.25")])
     @?= Map.fromList [("balance", "'\t5.25")]
 
@@ -1132,7 +1161,7 @@ testCsvifyEscapesListStartingWithNumber =
 -- become commas, as they always have.
 testCsvifyDefaultNumericColumnString :: IO ()
 testCsvifyDefaultNumericColumnString = do
-  let config = Map.fromList [("balance", ColumnSettings Nothing Nothing Nothing True Nothing)]
+  let config = Map.fromList [("balance", ColumnSettings Nothing Nothing Nothing True Nothing False)]
   csvifyByHeader config "orders" (Aeson.object [("balance", Aeson.String "N.A.")])
     @?= Map.fromList [("balance", "N,A,")]
 
@@ -1159,7 +1188,7 @@ paymentRequestKeys :: Vector ColumnKey
 paymentRequestKeys = Vector.fromList [ColumnKey "payment_request_id" Nothing, ColumnKey "placed_at" Nothing]
 
 columnEntry :: Maybe Text -> Text -> Maybe Int -> ColumnSettings
-columnEntry header dataPath decimals = ColumnSettings decimals header (Just dataPath) False Nothing
+columnEntry header dataPath decimals = ColumnSettings decimals header (Just dataPath) False Nothing False
 
 -- | A field printed as the given entries.
 fieldWithColumns :: [ColumnSettings] -> ColumnSettings
@@ -1251,9 +1280,9 @@ testCsvifyColumnsLikeOwnColumns = do
           ]
       separate =
         Map.fromList
-          [ ("name", ColumnSettings Nothing (Just "Name") (Just "name") False Nothing),
-            ("balance", ColumnSettings (Just 3) (Just "Balance") (Just "balance") False Nothing),
-            ("tags", ColumnSettings Nothing (Just "Tags") (Just "tags") False Nothing)
+          [ ("name", ColumnSettings Nothing (Just "Name") (Just "name") False Nothing False),
+            ("balance", ColumnSettings (Just 3) (Just "Balance") (Just "balance") False Nothing False),
+            ("tags", ColumnSettings Nothing (Just "Tags") (Just "tags") False Nothing False)
           ]
   csvifyByHeader fanOut "orders" (Aeson.object [("customer", customer)])
     @?= csvifyByHeader separate "orders" (Aeson.object [("name", customer), ("balance", customer), ("tags", customer)])
@@ -1278,9 +1307,9 @@ testCsvifyNumericPreservesOriginal :: IO ()
 testCsvifyNumericPreservesOriginal = do
   let config =
         Map.fromList
-          [ ("price", ColumnSettings Nothing (Just "Price") Nothing False Nothing),
-            ("quantity", ColumnSettings Nothing (Just "Quantity") Nothing False Nothing),
-            ("discount", ColumnSettings Nothing (Just "Discount") Nothing False Nothing)
+          [ ("price", ColumnSettings Nothing (Just "Price") Nothing False Nothing False),
+            ("quantity", ColumnSettings Nothing (Just "Quantity") Nothing False Nothing False),
+            ("discount", ColumnSettings Nothing (Just "Discount") Nothing False Nothing False)
           ]
       row =
         Aeson.object
@@ -1307,10 +1336,10 @@ testInferHeadersCustomConfig :: IO ()
 testInferHeadersCustomConfig = do
   let config =
         Map.fromList
-          [ ("payment_request_id", ColumnSettings Nothing (Just "Order ID") Nothing False Nothing),
-            ("placed_at", ColumnSettings Nothing (Just "Placed At") Nothing False Nothing),
-            ("customer", ColumnSettings Nothing (Just "Customer Email") (Just "profile.email") False Nothing),
-            ("attempts", ColumnSettings Nothing (Just "Card Type") (Just "payment.cardType") False Nothing)
+          [ ("payment_request_id", ColumnSettings Nothing (Just "Order ID") Nothing False Nothing False),
+            ("placed_at", ColumnSettings Nothing (Just "Placed At") Nothing False Nothing False),
+            ("customer", ColumnSettings Nothing (Just "Customer Email") (Just "profile.email") False Nothing False),
+            ("attempts", ColumnSettings Nothing (Just "Card Type") (Just "payment.cardType") False Nothing False)
           ]
   root <- parseRootSelection gqlQueryText
   inferHeaders config root
@@ -1350,6 +1379,27 @@ testCsvRowBytesSharedHeader = do
       fileColumns = inferColumns config root
   (.header) <$> fileColumns @?= ["Email", "Email"]
   csvRowBytes defaultCsvFormat config "orders" (Vector.fromList ((.key) <$> fileColumns)) row @?= "a@example.com,b@example.com\r\n"
+
+-- A tie-breaker the file's reader never asked for: selected and paged on, not
+-- printed.
+testOmittedField :: IO ()
+testOmittedField = do
+  root <- parseRootSelection "query { orders { createdAt id note } }"
+  let config = Map.fromList [("id", defaultColumnSettings {omit = True})]
+      row = Aeson.object [("createdAt", Aeson.String "2026-12-01"), ("id", Aeson.String "o_1"), ("note", Aeson.String "a")]
+      fileColumns = inferColumns config root
+  (.header) <$> fileColumns @?= ["createdAt", "note"]
+  csvRowBytes defaultCsvFormat config "orders" (Vector.fromList ((.key) <$> fileColumns)) row @?= "2026-12-01,a\r\n"
+  extractCursorValue root (PaginationField "createdAt" PaginationAsc :| [PaginationField "id" PaginationAsc]) row
+    @?= Right (PaginationCursor (Map.fromList [("createdAt", "2026-12-01"), ("id", "o_1")]))
+
+testCheckHasColumns :: IO ()
+testCheckHasColumns = do
+  root <- parseRootSelection "query { orders { id note } }"
+  let omitted = defaultColumnSettings {omit = True}
+  checkHasColumns (inferColumns (Map.fromList [("id", omitted)]) root) @?= Right ()
+  checkHasColumns (inferColumns (Map.fromList [("id", omitted), ("note", omitted)]) root)
+    @?= Left "The column config omits every field the query selects, so the file would have no columns"
 
 testExtractCursorMissingSelection :: IO ()
 testExtractCursorMissingSelection = do
@@ -1396,9 +1446,9 @@ testCsvifyNumericStringColumn :: IO ()
 testCsvifyNumericStringColumn = do
   let config =
         Map.fromList
-          [ ("amount", ColumnSettings Nothing (Just "Amount") Nothing True Nothing),
-            ("rate", ColumnSettings (Just 2) (Just "Rate") Nothing True Nothing),
-            ("reference", ColumnSettings Nothing (Just "Reference") Nothing False Nothing)
+          [ ("amount", ColumnSettings Nothing (Just "Amount") Nothing True Nothing False),
+            ("rate", ColumnSettings (Just 2) (Just "Rate") Nothing True Nothing False),
+            ("reference", ColumnSettings Nothing (Just "Reference") Nothing False Nothing False)
           ]
       row =
         Aeson.object
@@ -1500,18 +1550,18 @@ testNumericColumns = do
       \}"
   let config =
         Map.fromList
-          [ ("lineAmounts", ColumnSettings Nothing Nothing (Just "amount") False Nothing),
-            ("lineMemos", ColumnSettings Nothing Nothing (Just "memo") False Nothing)
+          [ ("lineAmounts", ColumnSettings Nothing Nothing (Just "amount") False Nothing False),
+            ("lineMemos", ColumnSettings Nothing Nothing (Just "memo") False Nothing False)
           ]
   numericColumns schema config root @?= Set.fromList ((`ColumnKey` Nothing) <$> ["totalAmount", "rate", "subsidiaryVat", "lineAmounts"])
 
 testMarkNumericColumns :: IO ()
 testMarkNumericColumns = do
-  let config = Map.fromList [("amount", ColumnSettings (Just 2) (Just "Amount") Nothing False Nothing)]
+  let config = Map.fromList [("amount", ColumnSettings (Just 2) (Just "Amount") Nothing False Nothing False)]
   markNumericColumns (Set.fromList [ColumnKey "amount" Nothing, ColumnKey "rate" Nothing]) config
     @?= Map.fromList
-      [ ("amount", ColumnSettings (Just 2) (Just "Amount") Nothing True Nothing),
-        ("rate", ColumnSettings Nothing Nothing Nothing True Nothing)
+      [ ("amount", ColumnSettings (Just 2) (Just "Amount") Nothing True Nothing False),
+        ("rate", ColumnSettings Nothing Nothing Nothing True Nothing False)
       ]
 
 testNumericColumnsEntries :: IO ()

@@ -41,11 +41,19 @@ separately; see [docs/releases.md](../docs/releases.md).
   `ColumnKey field Nothing`.
 - **`ColumnSettings` has a fifth field, `columns`** (#17). Code that builds it
   positionally adds `Nothing`, or starts from `defaultColumnSettings`.
+- **`ColumnSettings` has a sixth field, `omit`** (#30). Code that builds it
+  positionally adds `False`, or starts from `defaultColumnSettings`.
+- **`outputColumns` returns a list** (#30), empty for an omitted field, instead of
+  a `NonEmpty`. Drop the `toList` on its result.
 
 ### Added
 
 - `columns` in a column config: one selected field prints several columns, each
   with its own `header`, `dataPath` and `decimalPlaces` (#17).
+- `omit` in a column config: the field stays selected, so the export can page on
+  it, but prints no column (#30). An entry with `omit` and another setting does
+  not parse. `checkHasColumns` refuses a file without columns, which `runExport`
+  and the runner do before the first page.
 - `ColumnKey`, `OutputColumn`, `outputColumns`, `defaultColumnSettings` and
   `inferColumns` (#17).
 - `excelMaxColumns` and `checkColumnCount`, to refuse an Excel export with more

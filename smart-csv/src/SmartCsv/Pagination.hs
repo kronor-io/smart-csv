@@ -7,6 +7,7 @@ module SmartCsv.Pagination
     extractCursorValue,
     findResponsePaths,
     paginationFieldPath,
+    checkHasColumns,
     inferColumns,
     inferHeaders,
     parseOrderByFields,
@@ -47,13 +48,20 @@ newtype PaginationCursor = PaginationCursor
   deriving stock (Eq, Show)
 
 -- | The file's columns, in query order: each selected field's, one or one per
--- entry of its config's @columns@.
+-- entry of its config's @columns@, or none if its config omits it.
 inferColumns :: ColumnConfig -> Selection RAW -> [OutputColumn]
 inferColumns colConfig rootSelection =
   [ column
   | columnId <- gatherSelectionNames rootSelection,
-    column <- toList (outputColumns colConfig columnId)
+    column <- outputColumns colConfig columnId
   ]
+
+-- | Refuse a file without columns, which a config omitting every selected field
+-- would make: it has nothing to print.
+checkHasColumns :: [OutputColumn] -> Either Text ()
+checkHasColumns = \case
+  [] -> Left "The column config omits every field the query selects, so the file would have no columns"
+  _ -> Right ()
 
 -- | The headers of 'inferColumns'.  Two columns can share a header.
 inferHeaders :: ColumnConfig -> Selection RAW -> [Text]

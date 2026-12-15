@@ -389,6 +389,7 @@ export host request uploadRef pendingRef uploadedRef = do
       fileColumns = Pagination.inferColumns request.columnConfig rootSelection
       headers = Vector.fromList ((.header) <$> fileColumns)
       columnKeys = Vector.fromList ((.key) <$> fileColumns)
+  either (failWith . Fatal) pure (Pagination.checkHasColumns fileColumns)
   (csvFormat, columnConfig) <-
     if needsSchema request
       then markNumericColumns host request.csvFormat request.columnConfig rootSelection

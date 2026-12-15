@@ -98,7 +98,7 @@ testXlsxifyPrecision = do
 
 testXlsxifyManyDecimalPlaces :: IO ()
 testXlsxifyManyDecimalPlaces = do
-  let config = Map.fromList [("tiny", ColumnSettings (Just 31) Nothing Nothing False Nothing)]
+  let config = Map.fromList [("tiny", ColumnSettings (Just 31) Nothing Nothing False Nothing False)]
       row = Aeson.object [("tiny", Aeson.Number 1.9e-31)]
   -- The value keeps the 31 places it was truncated to, as in the CSV file; an
   -- Excel number format shows at most 30, so the cell is text.
@@ -108,7 +108,7 @@ testXlsxifyManyDecimalPlaces = do
 
 testXlsxifyNegativeDecimalPlaces :: IO ()
 testXlsxifyNegativeDecimalPlaces = do
-  let config = Map.fromList [("rounded", ColumnSettings (Just (-2)) Nothing Nothing False Nothing)]
+  let config = Map.fromList [("rounded", ColumnSettings (Just (-2)) Nothing Nothing False Nothing False)]
   xlsxifyByHeader config (Aeson.object [("rounded", Aeson.Number 1234.5)])
     @?= Map.fromList [("rounded", CellNumber "1200" (Just 0))]
 
@@ -116,8 +116,8 @@ testXlsxifyPathsAndArrays :: IO ()
 testXlsxifyPathsAndArrays = do
   let config =
         Map.fromList
-          [ ("attempts", ColumnSettings Nothing (Just "Card Type") (Just "payment.cardType") False Nothing),
-            ("customer", ColumnSettings Nothing (Just "Customer Email") (Just "profile.email") False Nothing)
+          [ ("attempts", ColumnSettings Nothing (Just "Card Type") (Just "payment.cardType") False Nothing False),
+            ("customer", ColumnSettings Nothing (Just "Customer Email") (Just "profile.email") False Nothing False)
           ]
       attempt cardType = Aeson.object [("payment", Aeson.object [("cardType", cardType)])]
       row =
@@ -143,7 +143,7 @@ testXlsxifyColumns = do
             ("balance", Aeson.String "1234.5678"),
             ("tags", Aeson.toJSON ["a", "b" :: Text])
           ]
-      entry header dataPath decimals = ColumnSettings decimals (Just header) (Just dataPath) False Nothing
+      entry header dataPath decimals = ColumnSettings decimals (Just header) (Just dataPath) False Nothing False
       fanOut =
         Map.fromList
           [ ( "customer",
@@ -172,8 +172,8 @@ testXlsxifyNumberArrays :: IO ()
 testXlsxifyNumberArrays = do
   let config =
         Map.fromList
-          [ ("amounts", ColumnSettings (Just 2) Nothing Nothing False Nothing),
-            ("rates", ColumnSettings Nothing Nothing Nothing True Nothing)
+          [ ("amounts", ColumnSettings (Just 2) Nothing Nothing False Nothing False),
+            ("rates", ColumnSettings Nothing Nothing Nothing True Nothing False)
           ]
       numbers = Aeson.Array . Vector.fromList
       row =
@@ -198,7 +198,7 @@ testRowBytes = do
 
 testRowBytesSharedHeader :: IO ()
 testRowBytesSharedHeader = do
-  let email dataPath = ColumnSettings Nothing (Just "Email") (Just dataPath) False Nothing
+  let email dataPath = ColumnSettings Nothing (Just "Email") (Just dataPath) False Nothing False
       config = Map.fromList [("customer", defaultColumnSettings {columns = Just (email "billing.email" :| [email "shipping.email"])})]
       address value = Aeson.object [("email", Aeson.String value)]
       row = Aeson.object [("customer", Aeson.object [("billing", address "a@example.com"), ("shipping", address "b@example.com")])]
@@ -209,7 +209,7 @@ testRowBytesSharedHeader = do
 -- file's columns with checkColumnCount before it starts the sheet.
 testColumnLimit :: IO ()
 testColumnLimit = do
-  let entry = ColumnSettings Nothing Nothing (Just "value") False Nothing
+  let entry = ColumnSettings Nothing Nothing (Just "value") False Nothing False
       columnsOf count = length (outputColumns (Map.fromList [("wide", defaultColumnSettings {columns = nonEmpty (replicate count entry)})]) "wide")
   checkColumnCount (columnsOf 16_384) @?= Right ()
   checkColumnCount (columnsOf 16_385) @?= Left "The export has 16385 columns; an Excel sheet holds at most 16384"
@@ -270,7 +270,7 @@ byHeader :: ColumnConfig -> Map ColumnKey a -> Map Text a
 byHeader config cells = Map.fromList [(headerOf columnKey, cell) | (columnKey, cell) <- Map.toList cells]
   where
     headerOf (ColumnKey columnId mIndex) =
-      maybe columnId (.header) (listToMaybe (drop (fromMaybe 0 mIndex) (toList (outputColumns config columnId))))
+      maybe columnId (.header) (listToMaybe (drop (fromMaybe 0 mIndex) (outputColumns config columnId)))
 
 xlsxifyByHeader :: ColumnConfig -> Aeson.Value -> Map Text XlsxCell
 xlsxifyByHeader config row = byHeader config (xlsxify config row)
@@ -282,8 +282,8 @@ fieldKeys = Vector.fromList . map (`ColumnKey` Nothing)
 numberConfig :: ColumnConfig
 numberConfig =
   Map.fromList
-    [ ("amount", ColumnSettings (Just 2) (Just "Amount") Nothing False Nothing),
-      ("rate", ColumnSettings Nothing Nothing Nothing True Nothing)
+    [ ("amount", ColumnSettings (Just 2) (Just "Amount") Nothing False Nothing False),
+      ("rate", ColumnSettings Nothing Nothing Nothing True Nothing False)
     ]
 
 -- | Bytes that deflate barely compresses.
