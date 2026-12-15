@@ -56,25 +56,47 @@ inferColumns colConfig rootSelection =
     column <- outputColumns colConfig columnId
   ]
 
--- | Refuse a config that omits a selected field when the root selects
--- fragments, inline or named: their fields print no column, so leaving out the
--- others could leave a file without the columns it was meant to have, or none.
--- Then refuse a file without columns, which a config omitting every selected
--- field would make: it has nothing to print.
+-- | Refuse a config that omits a field the query may select when the root
+-- selects fragments: their fields print no column, so leaving out the others
+-- could leave a file without the columns it was meant to have, or none.  A field
+-- counts if it is selected at the root or in an inline fragment there; with a
+-- named fragment spread at the root, whose fields the selection doesn't hold,
+-- any omitted field does.  Fragments below the root are fine.
+--
+-- Then refuse a config that omits every field the root selects, since the file
+-- would have no columns.  A query without columns for another reason, such as
+-- a root selecting only fragments, is left as it was.
 checkColumnConfig :: ColumnConfig -> Selection RAW -> Either Text ()
 checkColumnConfig colConfig rootSelection = do
-  let omitted = [columnId | columnId <- gatherSelectionNames rootSelection, Just ColumnSettings {omit = True} <- [Map.lookup columnId colConfig]]
-  unless (null omitted || not selectsFragments)
-    $ Left ("The column config omits " <> Text.intercalate ", " omitted <> ", but the query's root selects fragments, whose fields print no column: omit works only on a query without fragments at its root")
-  when (null (inferColumns colConfig rootSelection))
+  unless (null fragments || null omittedHere)
+    $ Left ("The column config omits " <> Text.intercalate ", " omittedHere <> ", but the query's root selects fragments, whose fields print no column: omit works only on a query without fragments at its root")
+  when (any omits topLevel && null (inferColumns colConfig rootSelection))
     $ Left "The column config omits every field the query selects, so the file would have no columns"
   where
-    selectsFragments = case rootSelection of
-      Selection {selectionContent = SelectionSet selections} -> any isFragment (toList selections)
+    rootChildren = case rootSelection of
+      Selection {selectionContent = SelectionSet selections} -> toList selections
+      _ -> []
+    topLevel = [selectionOutputName field | field@Selection {} <- rootChildren]
+    fragments = filter (not . isField) rootChildren
+    omittedKeys = [columnId | (columnId, ColumnSettings {omit = True}) <- Map.toList colConfig]
+    omits columnId = columnId `elem` omittedKeys
+    omittedHere
+      | any hasSpread fragments = omittedKeys
+      | otherwise = filter omits (nubOrd (topLevel <> concatMap inlineNames fragments))
+
+    isField = \case
+      Selection {} -> True
       _ -> False
-    isFragment = \case
+    inlineNames = \case
+      InlineFragment Fragment {fragmentSelection} -> concatMap fieldNames (toList fragmentSelection)
+      _ -> []
+    fieldNames = \case
+      field@Selection {} -> [selectionOutputName field]
+      other -> inlineNames other
+    hasSpread = \case
+      Spread {} -> True
+      InlineFragment Fragment {fragmentSelection} -> any hasSpread (toList fragmentSelection)
       Selection {} -> False
-      _ -> True
 
 -- | The headers of 'inferColumns'.  Two columns can share a header.
 inferHeaders :: ColumnConfig -> Selection RAW -> [Text]

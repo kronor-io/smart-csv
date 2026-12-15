@@ -1417,6 +1417,16 @@ testCheckColumnConfigFragments = do
   checkColumnConfig (Map.fromList [("amount", defaultColumnSettings {omit = True})]) inline @?= Right ()
   nested <- parseRootSelection "query { orders { id customer { ... on Customer { name } } } }"
   checkColumnConfig omitId nested @?= Right ()
+  -- The omitted field selected only inside the fragment: amount would be lost.
+  insideFragment <- parseRootSelection "query { orders { note ... on orders { id amount } } }"
+  checkColumnConfig omitId insideFragment @?= refused
+  checkColumnConfig (Map.fromList [("total", defaultColumnSettings {omit = True})]) insideFragment @?= Right ()
+  -- A named fragment's fields aren't in the selection, so any omitted field counts.
+  checkColumnConfig (Map.fromList [("total", defaultColumnSettings {omit = True})]) named
+    @?= Left "The column config omits total, but the query's root selects fragments, whose fields print no column: omit works only on a query without fragments at its root"
+  -- Without omit, a root selecting only fragments is left as it was.
+  onlyFragments <- parseRootSelection "query { orders { ... on orders { id } } }"
+  checkColumnConfig mempty onlyFragments @?= Right ()
 
 testExtractCursorMissingSelection :: IO ()
 testExtractCursorMissingSelection = do

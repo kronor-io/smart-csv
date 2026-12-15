@@ -928,7 +928,12 @@ testEverythingOmitted = do
 
 testOmitWithFragments :: IO ()
 testOmitWithFragments =
-  for_ [Text.replace "{ id note }" "{ id ... on payments { label: note } }" paymentsQuery, Text.replace "{ id note }" "{ id ...Label }" paymentsQuery <> " fragment Label on payments { label: note }"] \queryText -> do
+  for_
+    [ Text.replace "{ id note }" "{ id ... on payments { label: note } }" paymentsQuery,
+      Text.replace "{ id note }" "{ id ...Label }" paymentsQuery <> " fragment Label on payments { label: note }",
+      Text.replace "{ id note }" "{ note ... on payments { id amount } }" paymentsQuery
+    ]
+    \queryText -> do
     (fake, host) <- newFakeHost (responses threePages) limitsFor
     outcome <- runExport host (requestFor queryText Csv) {columnConfig = Map.fromList [("id", defaultColumnSettings {omit = True})]}
     outcome @?= Left (Fatal "The column config omits id, but the query's root selects fragments, whose fields print no column: omit works only on a query without fragments at its root")
