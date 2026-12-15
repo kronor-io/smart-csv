@@ -3,7 +3,7 @@
 module SmartCsv.Flatten
   ( csvify,
     gatherSelectionNames,
-    rowFields,
+    inlineNamedFragments,
     resolveValue,
     selectionOutputName,
   )
@@ -16,7 +16,8 @@ import Data.ByteString.Char8 qualified as ByteString.Char8
 import Data.Char (isSpace)
 import Data.Csv qualified as Csv
 import Data.Map.Strict qualified as Map
-import Data.Morpheus.Types.Internal.AST (Fragment (..), RAW, Selection (..), SelectionContent (..), unpackName)
+import Data.Morpheus.Internal.Utils qualified as Morpheus
+import Data.Morpheus.Types.Internal.AST (Fragment (..), FragmentName, Fragments, RAW, Ref (..), Selection (..), SelectionContent (..), unpackName)
 import Data.Set qualified as Set
 import Data.Scientific (FPFormat (Fixed), Scientific, formatScientific, scientific)
 import Data.Text qualified as Text
@@ -155,38 +156,51 @@ resolveValue (pathPart : rest) (Aeson.Object obj') = do
   resolveValue rest value
 resolveValue _ _ = Nothing
 
--- | The names (or aliases) a row of this selection has, in query order: see
--- 'rowFields'.
+-- | The names (or aliases) a row of this selection has, in query order,
+-- including those selected in inline fragments.  A name selected more than once
+-- is one field of the response, so it is listed once, where it first appears.
+-- A named fragment's fields are listed only once 'inlineNamedFragments' has put
+-- them in the selection.
 gatherSelectionNames :: Selection RAW -> [Text]
 gatherSelectionNames = \case
   InlineFragment {} -> mempty
   Spread {} -> mempty
-  sel@(Selection {selectionContent = SelectionSet _}) -> selectionOutputName <$> rowFields sel
+  Selection {selectionContent = SelectionSet selections} -> firstOfEach mempty (concatMap names (toList selections))
   sel@(Selection {}) -> pure (selectionOutputName sel)
-
--- | The fields a row of this selection has, in query order, including those of
--- inline fragments.  A name (or alias) selected more than once is one field of
--- the response, so only its first selection is kept.  Fields of named fragments
--- are not included: the selection doesn't hold them.
-rowFields :: Selection RAW -> [Selection RAW]
-rowFields = \case
-  Selection {selectionContent = SelectionSet selections} -> firstOfEachName mempty (concatMap fieldsOf (toList selections))
-  _ -> []
   where
-    fieldsOf :: Selection RAW -> [Selection RAW]
-    fieldsOf = \case
-      InlineFragment Fragment {fragmentSelection} -> concatMap fieldsOf (toList fragmentSelection)
+    names :: Selection RAW -> [Text]
+    names = \case
+      InlineFragment Fragment {fragmentSelection} -> concatMap names (toList fragmentSelection)
       Spread {} -> []
-      sel@(Selection {}) -> [sel]
+      sel@(Selection {}) -> [selectionOutputName sel]
 
-    firstOfEachName :: Set Text -> [Selection RAW] -> [Selection RAW]
-    firstOfEachName seen = \case
+    firstOfEach :: Set Text -> [Text] -> [Text]
+    firstOfEach seen = \case
       [] -> []
-      sel : rest
-        | name `Set.member` seen -> firstOfEachName seen rest
-        | otherwise -> sel : firstOfEachName (Set.insert name seen) rest
-        where
-          name = selectionOutputName sel
+      name : rest
+        | name `Set.member` seen -> firstOfEach seen rest
+        | otherwise -> name : firstOfEach (Set.insert name seen) rest
+
+-- | Put each named fragment's selection where it is spread, as an inline
+-- fragment on the same type, so that everything reading a selection sees the
+-- fields a row has.  A spread of a fragment the document doesn't define, or of
+-- one already being spread (a cycle, which GraphQL forbids), is left as it is,
+-- and contributes no fields.
+inlineNamedFragments :: Fragments RAW -> Selection RAW -> Selection RAW
+inlineNamedFragments fragments = go mempty
+  where
+    go :: Set FragmentName -> Selection RAW -> Selection RAW
+    go spreading = \case
+      sel@(Selection {selectionContent = SelectionSet selections}) ->
+        sel {selectionContent = SelectionSet (go spreading <$> selections)}
+      sel@(Selection {}) -> sel
+      InlineFragment fragment -> InlineFragment (inFragment spreading fragment)
+      spread@(Spread _ Ref {refName})
+        | refName `Set.member` spreading -> spread
+        | otherwise -> maybe spread (InlineFragment . inFragment (Set.insert refName spreading)) (Morpheus.lookup refName fragments)
+
+    inFragment :: Set FragmentName -> Fragment RAW -> Fragment RAW
+    inFragment spreading fragment = fragment {fragmentSelection = go spreading <$> fragment.fragmentSelection}
 
 selectionOutputName :: Selection RAW -> Text
 selectionOutputName sel = maybe (unpackName sel.selectionName) unpackName sel.selectionAlias

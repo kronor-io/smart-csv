@@ -11,12 +11,11 @@ import Data.Aeson qualified as Aeson
 import Data.Aeson.Types qualified as Aeson.Types
 import Data.List.NonEmpty qualified as NonEmpty
 import Data.Map.Strict qualified as Map
-import Data.Morpheus.Types.Internal.AST (RAW, Selection (..), SelectionContent (..), unpackName)
+import Data.Morpheus.Types.Internal.AST (Fragment (..), RAW, Selection (..), SelectionContent (..), unpackName)
 import Data.Set qualified as Set
 import RIO
-import RIO.List (find)
 import SmartCsv.ColumnConfig (ColumnConfig, ColumnKey (..), ColumnSettings (..), OutputColumn (..), defaultColumnSettings, outputColumns)
-import SmartCsv.Flatten (rowFields, selectionOutputName)
+import SmartCsv.Flatten (gatherSelectionNames, selectionOutputName)
 
 -- | The field types of every object type in the schema the export query runs
 -- against, keyed by type name and then field name.  List and non-null wrappers are
@@ -73,17 +72,20 @@ parseIntrospectionResponse = Aeson.Types.parseEither \value -> do
 
 -- | The columns whose printed value is a numeric scalar: a selected field's only
 -- column, or entries of its config's @columns@.  The leaf is found the way
--- 'SmartCsv.Flatten.csvify' finds it: follow the column's dataPath, then
--- keep descending while the selection has a single field.
+-- 'SmartCsv.Flatten.csvify' finds it in the response: follow the column's
+-- dataPath, then keep descending while the object has a single field.  A
+-- response merges every selection of a name, inside inline fragments or not, so
+-- each step looks at all of them, each on the type it is selected on: an inline
+-- fragment's type condition, where the schema knows that type.
 numericColumns :: SchemaTypes -> ColumnConfig -> Selection RAW -> Set ColumnKey
 numericColumns schema colConfig rootSelection =
   case (rootSelection, fieldType schema.queryTypeName rootSelection) of
     (Selection {selectionContent = SelectionSet _}, Just rowType) ->
       Set.fromList
         [ output.key
-        | column <- rowFields rootSelection,
-          output <- outputColumns colConfig (selectionOutputName column),
-          Just leafType <- [leafTypeOf output.dataPath rowType column],
+        | columnId <- gatherSelectionNames rootSelection,
+          output <- outputColumns colConfig columnId,
+          Just leafType <- [leafTypeOf output.dataPath (named columnId (childrenOf [(rowType, rootSelection)]))],
           leafType `Set.member` numericScalars
         ]
     _ -> mempty
@@ -93,21 +95,49 @@ numericColumns schema colConfig rootSelection =
       fields <- Map.lookup parentType schema.fieldTypes
       Map.lookup (unpackName selection.selectionName) fields
 
-    leafTypeOf :: [Text] -> Text -> Selection RAW -> Maybe Text
-    leafTypeOf path parentType selection = do
-      ownType <- fieldType parentType selection
-      case (selection.selectionContent, path) of
-        (SelectionField, []) -> Just ownType
-        (SelectionField, _) -> Nothing
-        (SelectionSet children, step : rest) -> do
-          child <- find ((== step) . selectionOutputName) (fieldSelections children)
-          leafTypeOf rest ownType child
-        (SelectionSet children, []) -> case fieldSelections children of
-          [onlyChild] -> leafTypeOf [] ownType onlyChild
-          _ -> Nothing
+    -- The type of the selections of one response name (each paired with the type
+    -- it is selected on) at the end of this path.
+    leafTypeOf :: [Text] -> [(Text, Selection RAW)] -> Maybe Text
+    leafTypeOf path selections =
+      let typed = [(ownType, selection) | (parentType, selection) <- selections, Just ownType <- [fieldType parentType selection]]
+          children = childrenOf typed
+       in case path of
+            step : rest -> leafTypeOf rest (named step children)
+            []
+              | all (isLeaf . snd) typed -> fst <$> listToMaybe typed
+              | [_] <- gatherNames children -> leafTypeOf [] children
+              | otherwise -> Nothing
 
-    fieldSelections :: (Foldable t) => t (Selection RAW) -> [Selection RAW]
-    fieldSelections children = [child | child@Selection {} <- toList children]
+    -- The fields these selections select, each with the type it is selected on.
+    childrenOf :: [(Text, Selection RAW)] -> [(Text, Selection RAW)]
+    childrenOf typed =
+      [ child
+      | (ownType, Selection {selectionContent = SelectionSet selections}) <- typed,
+        child <- concatMap (throughFragments ownType) (toList selections)
+      ]
+
+    throughFragments :: Text -> Selection RAW -> [(Text, Selection RAW)]
+    throughFragments parentType = \case
+      InlineFragment Fragment {fragmentType, fragmentSelection} ->
+        concatMap (throughFragments (conditionType parentType (unpackName fragmentType))) (toList fragmentSelection)
+      Spread {} -> []
+      selection@Selection {} -> [(parentType, selection)]
+
+    conditionType :: Text -> Text -> Text
+    conditionType parentType condition
+      | condition `Map.member` schema.fieldTypes = condition
+      | otherwise = parentType
+
+    named :: Text -> [(Text, Selection RAW)] -> [(Text, Selection RAW)]
+    named name = filter ((== name) . selectionOutputName . snd)
+
+    gatherNames :: [(Text, Selection RAW)] -> [Text]
+    gatherNames = nubOrd . fmap (selectionOutputName . snd)
+
+    isLeaf :: Selection RAW -> Bool
+    isLeaf = \case
+      Selection {selectionContent = SelectionField} -> True
+      _ -> False
 
 -- | Flag the given columns as numeric, adding a default entry for a field the
 -- config does not mention.  Each field's entries are gone through once, however

@@ -120,7 +120,7 @@ Once a request is accepted:
 
 ### JSON To CSV
 
-Each selected GraphQL field produces one CSV column, one per entry when its config lists `columns` (see [Several columns from one field](column-presets.md#several-columns-from-one-field)), or none when its config omits it (see [Leaving a field out](column-presets.md#leaving-a-field-out)).
+Each selected GraphQL field produces one CSV column, one per entry when its config lists `columns` (see [Several columns from one field](column-presets.md#several-columns-from-one-field)), or none when its config omits it (see [Leaving a field out](column-presets.md#leaving-a-field-out)). A field selected in a fragment, inline or named, counts like any other; a name selected more than once is one column.
 
 Given a GraphQL response row:
 

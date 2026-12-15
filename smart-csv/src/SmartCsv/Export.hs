@@ -67,6 +67,7 @@ import SmartCsv.CsvFormat (CsvFormat (..), DecimalSeparator (..), NumberDetectio
 import SmartCsv.ErrorHandling (ErrorAction (..))
 import SmartCsv.ErrorHandling qualified as ErrorHandling
 import SmartCsv.ExportFormat (ExportFormat (..))
+import SmartCsv.Flatten qualified as Flatten
 import SmartCsv.ExportFormat qualified as ExportFormat
 import SmartCsv.Pagination (PaginationCursor, PaginationField)
 import SmartCsv.Pagination qualified as Pagination
@@ -529,8 +530,11 @@ rootFieldOf genericQuery =
         $ Left "Only a query can be exported: a mutation or a subscription would run again for every page"
       case toList operation.operationSelection of
         [] -> Left "SelectionSet is empty, could not infer root query"
-        selection@Selection {} : _ -> do
-          let arguments = selection.selectionArguments
+        parsed@Selection {} : _ -> do
+          -- Named fragments inlined, so the order and the file's columns see
+          -- every field a row has.
+          let selection = Flatten.inlineNamedFragments executableDocument.fragments parsed
+              arguments = selection.selectionArguments
               limitIsRowLimit = case Morpheus.lookup "limit" arguments of
                 Just Argument {argumentValue = VariableValue Ref {refName = "rowLimit"}} -> True
                 _ -> False
@@ -562,7 +566,7 @@ orderFields genericQuery definitions selection order =
       | firstField.paginationFieldName == paginationKey -> do
           for_ (firstField : otherFields) \field ->
             when (null (Pagination.findResponsePaths (Pagination.paginationFieldPath field.paginationFieldName) selection))
-              $ Left ("The query's root field is ordered by " <> field.paginationFieldName <> ", which it doesn't select (outside a named fragment): each page starts after the last row's value of it")
+              $ Left ("The query's root field is ordered by " <> field.paginationFieldName <> ", which it doesn't select: each page starts after the last row's value of it")
           Right (firstField :| otherFields)
       | otherwise ->
           Left ("The query's root field must be ordered by its pagination key, " <> paginationKey <> ", first; it is ordered by " <> firstField.paginationFieldName <> " first")

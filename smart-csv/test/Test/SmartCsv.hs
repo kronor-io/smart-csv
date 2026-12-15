@@ -9,6 +9,7 @@ import Data.Morpheus.Core (parseRequest)
 import Data.Morpheus.Internal.Ext (Result (..))
 import Data.Morpheus.Types.IO (GQLRequest (..))
 import Data.Morpheus.Types.Internal.AST (ExecutableDocument (..), Operation (..), RAW, Selection)
+import RIO.Text qualified as Text
 import Data.Vector qualified as Vector
 import SmartCsv.ColumnConfig (ColumnConfig, ColumnKey (..), ColumnSettings (..), defaultColumnSettings, parseColumnConfig)
 -- OutputColumn's fields, for .header and .key: unqualified they would make record
@@ -20,7 +21,7 @@ import RIO.Set qualified as Set
 import SmartCsv.ColumnConfig qualified as ColumnConfig
 import SmartCsv.CsvFormat (CsvFormat (..), DecimalSeparator (..), NumberDetection (..), defaultCsvFormat, escapeFormula)
 import SmartCsv.ErrorHandling (ErrorAction (..), classifyCursorError, classifyHttpStatusError, classifyJsonDecodeError, classifyResponseError, classifyTokenClaimsError)
-import SmartCsv.Flatten (csvify, gatherSelectionNames)
+import SmartCsv.Flatten (csvify, gatherSelectionNames, inlineNamedFragments)
 import SmartCsv.Notification (CompletionEmail (..), EnqueueMeta (..), defaultEnqueueMeta, mkCompletionEmail)
 import SmartCsv.Pagination (CursorError (..), PaginationCursor (..), PaginationDirection (..), PaginationField (..), checkHasColumns, extractCursorValue, inferColumns, inferHeaders)
 import SmartCsv.Query (DecodedResponsePage (..), GenericQuery (..), ResponseError (..), buildRequestBody, csvRowBytes, decodeResponseChunk, decodeResponsePage, decodeResponseRows, decodedResponsePageBytes, resolvePaginationFields, resolvePaginationKey)
@@ -31,7 +32,7 @@ import Test.SmartCsv.Export qualified
 import Test.SmartCsv.Xlsx (byHeader)
 import Test.SmartCsv.Xlsx qualified
 import Test.Tasty (TestTree, defaultMain, testGroup)
-import Test.Tasty.HUnit (assertFailure, testCase, (@?=))
+import Test.Tasty.HUnit (assertBool, assertFailure, testCase, (@?=))
 
 main :: IO ()
 main = defaultMain tests
@@ -43,6 +44,7 @@ tests =
     [ testCase "csvify extracts nested values via configured data paths" testCsvify,
       testCase "gatherSelectionNames returns direct selected fields" testGatherSelectionNames,
       testCase "gatherSelectionNames includes inline fragments' fields, each name once" testGatherSelectionNamesInlineFragments,
+      testCase "inlineNamedFragments puts named fragments' fields in the selection, and stops at a cycle" testInlineNamedFragments,
       testCase "extractCursorValue reads an aliased pagination field" testExtractCursorWithAlias,
       testCase "extractCursorValue captures composite order cursor values" testExtractCursorCompositeOrder,
       testCase "extractCursorValue captures nested cursor values from raw rows" testExtractCursorValueNested,
@@ -124,6 +126,9 @@ tests =
       testCase "parseIntrospectionResponse keeps the named type of each field" testParseIntrospectionResponse,
       testCase "numericColumns finds the columns that print a numeric scalar, inline fragments' too" testNumericColumns,
       testCase "markNumericColumns flags configured and unconfigured columns" testMarkNumericColumns,
+      testCase "numericColumns follows a data path through every selection of a name, in either order" testNumericColumnsMergedSelections,
+      testCase "numericColumns looks a field up on its inline fragment's type" testNumericColumnsTypeCondition,
+      testCase "numericColumns follows a data path into a nested inline fragment" testNumericColumnsNestedFragment,
       testCase "numericColumns checks each entry of columns on its own" testNumericColumnsEntries,
       testCase "markNumericColumns flags one entry of columns" testMarkNumericColumnsEntry,
       testCase "markNumericColumns flags several entries of one field" testMarkNumericColumnsEntries,
@@ -177,6 +182,11 @@ testGatherSelectionNamesInlineFragments :: IO ()
 testGatherSelectionNamesInlineFragments = do
   root <- parseRootSelection "query { payments { id ... on payments { label: note id ... on payments { amount } } note ...Rest } } fragment Rest on payments { currency }"
   gatherSelectionNames root @?= ["id", "label", "amount", "note"]
+
+testInlineNamedFragments :: IO ()
+testInlineNamedFragments = do
+  root <- parseInlinedRootSelection "query { payments { id ...Amounts } } fragment Amounts on payments { amount ...Rest } fragment Rest on payments { currency ...Amounts }"
+  gatherSelectionNames root @?= ["id", "amount", "currency"]
 
 testExtractCursorWithAlias :: IO ()
 testExtractCursorWithAlias = do
@@ -669,6 +679,17 @@ parseRootSelection q =
       case headMaybe (toList executableDocument.operation.operationSelection) of
         Nothing -> assertFailure "empty selection set" >> error "unreachable"
         Just root -> pure root
+
+-- | 'parseRootSelection' with the document's named fragments inlined, as the
+-- engine does.
+parseInlinedRootSelection :: Text -> IO (Selection RAW)
+parseInlinedRootSelection q =
+  case parseRequest (GQLRequest {query = q, operationName = Nothing, variables = Nothing}) of
+    Failure errs -> assertFailure ("query parse failed: " <> show errs) >> error "unreachable"
+    Success executableDocument _warnings ->
+      case headMaybe (toList executableDocument.operation.operationSelection) of
+        Nothing -> assertFailure "empty selection set" >> error "unreachable"
+        Just root -> pure (inlineNamedFragments executableDocument.fragments root)
 
 -- | Sample column config used across several tests.
 columnConfig :: ColumnConfig
@@ -1561,6 +1582,61 @@ testNumericColumns = do
             ("lineMemos", ColumnSettings Nothing Nothing (Just "memo") False Nothing False)
           ]
   numericColumns schema config root @?= Set.fromList ((`ColumnKey` Nothing) <$> ["totalAmount", "rate", "subsidiaryVat", "lineAmounts", "fragmentAmount"])
+
+-- | Orders with a customer, and payments listed through an interface that
+-- only one of its types gives an amount.
+fragmentSchema :: SchemaTypes
+fragmentSchema =
+  SchemaTypes
+    { queryTypeName = "query_root",
+      fieldTypes =
+        Map.fromList
+          [ ("query_root", Map.fromList [("orders", "orders"), ("payments", "PaymentLike")]),
+            ("orders", Map.fromList [("id", "Int"), ("customer", "Customer")]),
+            ("Customer", Map.fromList [("name", "String"), ("balance", "numeric")]),
+            ("PaymentLike", Map.fromList [("id", "Int")]),
+            ("Payment", Map.fromList [("id", "Int"), ("amount", "numeric")])
+          ]
+    }
+
+-- | The column is numeric, and a number sent as a string prints with a decimal
+-- comma.
+assertNumericColumn :: Text -> ColumnConfig -> Text -> Aeson.Value -> IO ()
+assertNumericColumn queryText config columnId row = do
+  root <- parseRootSelection queryText
+  let numeric = numericColumns fragmentSchema config root
+      marked = markNumericColumns numeric config
+  assertBool (Text.unpack (columnId <> " is numeric in " <> queryText)) (ColumnKey columnId Nothing `Set.member` numeric)
+  Map.lookup columnId (csvifyByHeader marked "orders" row) @?= Just "12,50"
+
+-- GraphQL merges the selections of a name, so @balance@ is in the response
+-- whichever selection asks for it.
+testNumericColumnsMergedSelections :: IO ()
+testNumericColumnsMergedSelections = do
+  let config = Map.fromList [("customer", defaultColumnSettings {dataPath = Just "balance"})]
+      row = Aeson.object [("customer", Aeson.object [("name", Aeson.String "Ada"), ("balance", Aeson.String "12.50")])]
+  for_
+    [ "query { orders { customer { name } ... on orders { customer { balance } } } }",
+      "query { orders { ... on orders { customer { balance } } customer { name } } }",
+      "query { orders { customer { name } customer { balance } } }"
+    ]
+    \queryText -> assertNumericColumn queryText config "customer" row
+
+testNumericColumnsTypeCondition :: IO ()
+testNumericColumnsTypeCondition =
+  assertNumericColumn "query { payments { id ... on Payment { amount } } }" mempty "amount" (Aeson.object [("id", Aeson.Number 1), ("amount", Aeson.String "12.50")])
+
+testNumericColumnsNestedFragment :: IO ()
+testNumericColumnsNestedFragment = do
+  let row = Aeson.object [("customer", Aeson.object [("balance", Aeson.String "12.50")])]
+      balance = Map.fromList [("customer", defaultColumnSettings {dataPath = Just "balance"})]
+  for_
+    [ "query { orders { customer { ... on Customer { balance } } } }",
+      "query { orders { ... on orders { customer { ... on Customer { balance } } } } }"
+    ]
+    \queryText -> do
+      assertNumericColumn queryText balance "customer" row
+      assertNumericColumn queryText mempty "customer" row
 
 testMarkNumericColumns :: IO ()
 testMarkNumericColumns = do

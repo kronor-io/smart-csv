@@ -130,8 +130,9 @@ paginationFieldPath fieldName =
 -- | Every path in the response where a field's value can be, in selection
 -- order: a field can be selected more than once, under different aliases, and
 -- inside inline fragments, whose fields come back alongside the others.  A
--- named fragment's fields aren't reached: it is defined elsewhere in the
--- document.
+-- named fragment's fields are reached only once
+-- 'SmartCsv.Flatten.inlineNamedFragments' has put them in the selection, as
+-- 'SmartCsv.Export.runExport' does.
 findResponsePaths :: NonEmpty Text -> Selection RAW -> [NonEmpty Text]
 findResponsePaths targetPath = \case
   sel@Selection {} -> case sel.selectionContent of

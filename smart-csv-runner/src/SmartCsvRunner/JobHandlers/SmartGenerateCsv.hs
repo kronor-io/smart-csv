@@ -37,6 +37,7 @@ import SmartCsv.CsvFormat (defaultCsvFormat)
 import SmartCsv.ErrorHandling qualified as SmartCsvErrorHandling
 import SmartCsv.ExportFormat (ExportFormat (..))
 import SmartCsv.ExportFormat qualified as ExportFormat
+import SmartCsv.Flatten qualified as SmartCsvFlatten
 import SmartCsv.Notification qualified as SmartCsvNotification
 import SmartCsv.Pagination qualified as SmartCsv
 import SmartCsv.Query (EncodedResponsePage (..), GenericQuery (..))
@@ -124,7 +125,7 @@ generateCSV payload = do
           maybe
             (Job.giveupS logSource "SelectionSet is empty, could not infer root query")
             pure
-            (headMaybe (toList executableDocument.operation.operationSelection))
+            (SmartCsvFlatten.inlineNamedFragments executableDocument.fragments <$> headMaybe (toList executableDocument.operation.operationSelection))
         let inferredRoot = unpackName inferredRootField.selectionName
             fileName = inferredRoot <> "." <> ExportFormat.exportFormatExtension exportFormat
             s3Path = [iii|smartPaymentCsv/#{shardId payload}/#{csvId payload}/|] :: Text
