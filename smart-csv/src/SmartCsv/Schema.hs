@@ -16,7 +16,7 @@ import Data.Set qualified as Set
 import RIO
 import RIO.List (find)
 import SmartCsv.ColumnConfig (ColumnConfig, ColumnKey (..), ColumnSettings (..), OutputColumn (..), defaultColumnSettings, outputColumns)
-import SmartCsv.Flatten (selectionOutputName)
+import SmartCsv.Flatten (rowFields, selectionOutputName)
 
 -- | The field types of every object type in the schema the export query runs
 -- against, keyed by type name and then field name.  List and non-null wrappers are
@@ -78,10 +78,10 @@ parseIntrospectionResponse = Aeson.Types.parseEither \value -> do
 numericColumns :: SchemaTypes -> ColumnConfig -> Selection RAW -> Set ColumnKey
 numericColumns schema colConfig rootSelection =
   case (rootSelection, fieldType schema.queryTypeName rootSelection) of
-    (Selection {selectionContent = SelectionSet columns}, Just rowType) ->
+    (Selection {selectionContent = SelectionSet _}, Just rowType) ->
       Set.fromList
         [ output.key
-        | column@Selection {} <- toList columns,
+        | column <- rowFields rootSelection,
           output <- outputColumns colConfig (selectionOutputName column),
           Just leafType <- [leafTypeOf output.dataPath rowType column],
           leafType `Set.member` numericScalars

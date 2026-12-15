@@ -3,6 +3,7 @@
 module SmartCsv.Flatten
   ( csvify,
     gatherSelectionNames,
+    rowFields,
     resolveValue,
     selectionOutputName,
   )
@@ -15,7 +16,8 @@ import Data.ByteString.Char8 qualified as ByteString.Char8
 import Data.Char (isSpace)
 import Data.Csv qualified as Csv
 import Data.Map.Strict qualified as Map
-import Data.Morpheus.Types.Internal.AST (RAW, Selection (..), SelectionContent (..), unpackName)
+import Data.Morpheus.Types.Internal.AST (Fragment (..), RAW, Selection (..), SelectionContent (..), unpackName)
+import Data.Set qualified as Set
 import Data.Scientific (FPFormat (Fixed), Scientific, formatScientific, scientific)
 import Data.Text qualified as Text
 import Data.Vector qualified
@@ -153,21 +155,38 @@ resolveValue (pathPart : rest) (Aeson.Object obj') = do
   resolveValue rest value
 resolveValue _ _ = Nothing
 
+-- | The names (or aliases) a row of this selection has, in query order: see
+-- 'rowFields'.
 gatherSelectionNames :: Selection RAW -> [Text]
-gatherSelectionNames = go
-  where
-    go :: Selection RAW -> [Text]
-    go InlineFragment {} = mempty
-    go Spread {} = mempty
-    go sel@(Selection {}) =
-      case sel.selectionContent of
-        SelectionSet sss -> mapMaybe immediateSelectionName (toList sss)
-        _ -> pure (selectionOutputName sel)
+gatherSelectionNames = \case
+  InlineFragment {} -> mempty
+  Spread {} -> mempty
+  sel@(Selection {selectionContent = SelectionSet _}) -> selectionOutputName <$> rowFields sel
+  sel@(Selection {}) -> pure (selectionOutputName sel)
 
-    immediateSelectionName :: Selection RAW -> Maybe Text
-    immediateSelectionName InlineFragment {} = Nothing
-    immediateSelectionName Spread {} = Nothing
-    immediateSelectionName sel@(Selection {}) = Just (selectionOutputName sel)
+-- | The fields a row of this selection has, in query order, including those of
+-- inline fragments.  A name (or alias) selected more than once is one field of
+-- the response, so only its first selection is kept.  Fields of named fragments
+-- are not included: the selection doesn't hold them.
+rowFields :: Selection RAW -> [Selection RAW]
+rowFields = \case
+  Selection {selectionContent = SelectionSet selections} -> firstOfEachName mempty (concatMap fieldsOf (toList selections))
+  _ -> []
+  where
+    fieldsOf :: Selection RAW -> [Selection RAW]
+    fieldsOf = \case
+      InlineFragment Fragment {fragmentSelection} -> concatMap fieldsOf (toList fragmentSelection)
+      Spread {} -> []
+      sel@(Selection {}) -> [sel]
+
+    firstOfEachName :: Set Text -> [Selection RAW] -> [Selection RAW]
+    firstOfEachName seen = \case
+      [] -> []
+      sel : rest
+        | name `Set.member` seen -> firstOfEachName seen rest
+        | otherwise -> sel : firstOfEachName (Set.insert name seen) rest
+        where
+          name = selectionOutputName sel
 
 selectionOutputName :: Selection RAW -> Text
 selectionOutputName sel = maybe (unpackName sel.selectionName) unpackName sel.selectionAlias

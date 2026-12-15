@@ -100,6 +100,13 @@ separately; see [docs/releases.md](../docs/releases.md).
   returned `CursorColumnMissing` for the first, and read only the first
   selection for the second. `findResponsePaths` and `paginationFieldPath` are
   exported.
+- A field selected inside an inline fragment of the root prints a column (#31).
+  `gatherSelectionNames`, and so `inferColumns`, skipped such fields, so their
+  values were fetched but never written. A name selected more than once, inside
+  a fragment or not, is still one column, where it first appears. Numeric
+  detection finds these columns too. Files of a query that selects fields in
+  inline fragments gain their columns; fields of named fragments still print
+  none. `rowFields` gives the fields themselves.
 
 ## 0.1.0.0
 

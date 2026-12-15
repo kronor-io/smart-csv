@@ -77,7 +77,8 @@ tests =
       testCase "introspection sends no schema query for a CSV file with a decimal point and no escaping" testNoSchemaNeeded,
       testCase "an omitted tie-breaker pages a CSV file past tied rows without printing it" (testOmittedTieBreaker Csv),
       testCase "an omitted tie-breaker pages an Excel file past tied rows without printing it" (testOmittedTieBreaker Xlsx),
-      testCase "a config omitting every selected field is fatal before any request" testEverythingOmitted
+      testCase "a config omitting every selected field is fatal before any request" testEverythingOmitted,
+      testCase "a field of an inline fragment prints a column, and omitting the rest leaves it the file's one" testInlineFragmentColumn
     ]
 
 -- | What the fake host saw.  Parts are uploaded from several threads, so
@@ -924,3 +925,26 @@ testEverythingOmitted = do
   outcome <- runExport host (request Csv) {columnConfig = Map.fromList [("id", omitted), ("note", omitted)]}
   outcome @?= Left (Fatal "The column config omits every field the query selects, so the file would have no columns")
   readIORef fake.requests >>= (@?= 0) . length
+
+-- | @id@ outside the fragment, omitted; @label@ only inside it.
+testInlineFragmentColumn :: IO ()
+testInlineFragmentColumn = do
+  let queryText = Text.replace "{ id note }" "{ id ... on payments { label: note } }" paymentsQuery
+      row :: (Int, Text) -> Aeson.Value
+      row (paymentId, label) = Aeson.object ["id" .= paymentId, "label" .= label]
+      pageOf rows = Right (Aeson.encode (Aeson.object ["data" .= Aeson.object ["payments" .= (row <$> rows)]]))
+      omitted = defaultColumnSettings {omit = True}
+      omitting fields = (requestFor queryText Csv) {columnConfig = Map.fromList ((,omitted) <$> fields)}
+  (fake, host) <- newFakeHost (responses [pageOf [(1, "a"), (2, "b")], pageOf [(3, "c")]]) limitsFor
+  outcome <- runExport host (omitting ["id"])
+  either (assertFailure . show) (const (pure ())) outcome
+  bodies <- readIORef fake.requests
+  case bodies of
+    _ : secondBody : _ -> variable "paginationCondition" secondBody @?= Just (Aeson.object ["id" .= Aeson.object ["_gt" .= ("2" :: Text)]])
+    _ -> assertFailure ("expected a second request, got " <> show (length bodies))
+  objects <- readIORef fake.objects
+  Map.lookup "exports/payments.csv" objects @?= Just "label\r\na\r\nb\r\nc\r\n"
+  (everythingOmitted, host') <- newFakeHost (responses [pageOf [(1, "a")]]) limitsFor
+  runExport host' (omitting ["id", "label"])
+    >>= (@?= Left (Fatal "The column config omits every field the query selects, so the file would have no columns"))
+  readIORef everythingOmitted.requests >>= (@?= 0) . length

@@ -42,6 +42,7 @@ tests =
     "SmartCsv"
     [ testCase "csvify extracts nested values via configured data paths" testCsvify,
       testCase "gatherSelectionNames returns direct selected fields" testGatherSelectionNames,
+      testCase "gatherSelectionNames includes inline fragments' fields, each name once" testGatherSelectionNamesInlineFragments,
       testCase "extractCursorValue reads an aliased pagination field" testExtractCursorWithAlias,
       testCase "extractCursorValue captures composite order cursor values" testExtractCursorCompositeOrder,
       testCase "extractCursorValue captures nested cursor values from raw rows" testExtractCursorValueNested,
@@ -121,7 +122,7 @@ tests =
       testCase "escapeFormula prefixes only cells that start with a formula character" testEscapeFormula,
       testCase "introspectionRequestBody is a valid GraphQL query" testIntrospectionRequestBodyParses,
       testCase "parseIntrospectionResponse keeps the named type of each field" testParseIntrospectionResponse,
-      testCase "numericColumns finds the columns that print a numeric scalar" testNumericColumns,
+      testCase "numericColumns finds the columns that print a numeric scalar, inline fragments' too" testNumericColumns,
       testCase "markNumericColumns flags configured and unconfigured columns" testMarkNumericColumns,
       testCase "numericColumns checks each entry of columns on its own" testNumericColumnsEntries,
       testCase "markNumericColumns flags one entry of columns" testMarkNumericColumnsEntry,
@@ -171,6 +172,11 @@ testGatherSelectionNames = do
           "customer",
           "attempts"
         ]
+
+testGatherSelectionNamesInlineFragments :: IO ()
+testGatherSelectionNamesInlineFragments = do
+  root <- parseRootSelection "query { payments { id ... on payments { label: note id ... on payments { amount } } note ...Rest } } fragment Rest on payments { currency }"
+  gatherSelectionNames root @?= ["id", "label", "amount", "note"]
 
 testExtractCursorWithAlias :: IO ()
 testExtractCursorWithAlias = do
@@ -1546,6 +1552,7 @@ testNumericColumns = do
       \    subsidiaryBoth: subsidiary { name vatRate } \
       \    lineAmounts: journalLines { amount memo } \
       \    lineMemos: journalLines { amount memo } \
+      \    ... on Journal { fragmentAmount: totalAmount fragmentMemo: memo } \
       \  } \
       \}"
   let config =
@@ -1553,7 +1560,7 @@ testNumericColumns = do
           [ ("lineAmounts", ColumnSettings Nothing Nothing (Just "amount") False Nothing False),
             ("lineMemos", ColumnSettings Nothing Nothing (Just "memo") False Nothing False)
           ]
-  numericColumns schema config root @?= Set.fromList ((`ColumnKey` Nothing) <$> ["totalAmount", "rate", "subsidiaryVat", "lineAmounts"])
+  numericColumns schema config root @?= Set.fromList ((`ColumnKey` Nothing) <$> ["totalAmount", "rate", "subsidiaryVat", "lineAmounts", "fragmentAmount"])
 
 testMarkNumericColumns :: IO ()
 testMarkNumericColumns = do
