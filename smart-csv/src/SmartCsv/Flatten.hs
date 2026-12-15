@@ -19,6 +19,7 @@ import Data.Map.Strict qualified as Map
 import Data.Morpheus.Internal.Utils qualified as Morpheus
 import Data.Morpheus.Types.Internal.AST (Fragment (..), FragmentName, Fragments, RAW, Ref (..), Selection (..), SelectionContent (..), unpackName)
 import Data.Set qualified as Set
+import Data.Traversable (mapAccumL)
 import Data.Scientific (FPFormat (Fixed), Scientific, formatScientific, scientific)
 import Data.Text qualified as Text
 import Data.Vector qualified
@@ -183,24 +184,33 @@ gatherSelectionNames = \case
 
 -- | Put each named fragment's selection where it is spread, as an inline
 -- fragment on the same type, so that everything reading a selection sees the
--- fields a row has.  A spread of a fragment the document doesn't define, or of
--- one already being spread (a cycle, which GraphQL forbids), is left as it is,
--- and contributes no fields.
+-- fields a row has.  A fragment is put in once per object: its fields merge into
+-- the same object however often it is spread there, so a later spread of it is
+-- left as it is, as is a spread of a fragment the document doesn't define, or of
+-- one inside itself (a cycle, which GraphQL forbids).  A spread left as it is
+-- contributes no fields.  Fragments shared by other fragments are so expanded
+-- once per object, not once per path to them.
 inlineNamedFragments :: Fragments RAW -> Selection RAW -> Selection RAW
-inlineNamedFragments fragments = go mempty
+inlineNamedFragments fragments = snd . go mempty mempty
   where
-    go :: Set FragmentName -> Selection RAW -> Selection RAW
-    go spreading = \case
+    -- The fragments being expanded around this selection, and those already put
+    -- in this object.
+    go :: Set FragmentName -> Set FragmentName -> Selection RAW -> (Set FragmentName, Selection RAW)
+    go enclosing inObject = \case
       sel@(Selection {selectionContent = SelectionSet selections}) ->
-        sel {selectionContent = SelectionSet (go spreading <$> selections)}
-      sel@(Selection {}) -> sel
-      InlineFragment fragment -> InlineFragment (inFragment spreading fragment)
+        (inObject, sel {selectionContent = SelectionSet (snd (mapAccumL (go enclosing) mempty selections))})
+      sel@(Selection {}) -> (inObject, sel)
+      InlineFragment fragment -> InlineFragment <$> expand enclosing inObject fragment
       spread@(Spread _ Ref {refName})
-        | refName `Set.member` spreading -> spread
-        | otherwise -> maybe spread (InlineFragment . inFragment (Set.insert refName spreading)) (Morpheus.lookup refName fragments)
+        | refName `Set.member` enclosing || refName `Set.member` inObject -> (inObject, spread)
+        | otherwise -> case Morpheus.lookup refName fragments of
+            Nothing -> (inObject, spread)
+            Just fragment -> InlineFragment <$> expand (Set.insert refName enclosing) (Set.insert refName inObject) fragment
 
-    inFragment :: Set FragmentName -> Fragment RAW -> Fragment RAW
-    inFragment spreading fragment = fragment {fragmentSelection = go spreading <$> fragment.fragmentSelection}
+    expand :: Set FragmentName -> Set FragmentName -> Fragment RAW -> (Set FragmentName, Fragment RAW)
+    expand enclosing inObject fragment =
+      let (inObject', selections) = mapAccumL (go enclosing) inObject fragment.fragmentSelection
+       in (inObject', fragment {fragmentSelection = selections})
 
 selectionOutputName :: Selection RAW -> Text
 selectionOutputName sel = maybe (unpackName sel.selectionName) unpackName sel.selectionAlias

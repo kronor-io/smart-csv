@@ -81,13 +81,14 @@ numericColumns :: SchemaTypes -> ColumnConfig -> Selection RAW -> Set ColumnKey
 numericColumns schema colConfig rootSelection =
   case (rootSelection, fieldType schema.queryTypeName rootSelection) of
     (Selection {selectionContent = SelectionSet _}, Just rowType) ->
-      Set.fromList
-        [ output.key
-        | columnId <- gatherSelectionNames rootSelection,
-          output <- outputColumns colConfig columnId,
-          Just leafType <- [leafTypeOf output.dataPath (named columnId (childrenOf [(rowType, rootSelection)]))],
-          leafType `Set.member` numericScalars
-        ]
+      let rowFields = Map.fromListWith (flip (<>)) [(selectionOutputName field, [typed]) | typed@(_, field) <- childrenOf [(rowType, rootSelection)]]
+       in Set.fromList
+            [ output.key
+            | columnId <- gatherSelectionNames rootSelection,
+              output <- outputColumns colConfig columnId,
+              Just leafType <- [leafTypeOf output.dataPath (Map.findWithDefault [] columnId rowFields)],
+              leafType `Set.member` numericScalars
+            ]
     _ -> mempty
   where
     fieldType :: Text -> Selection RAW -> Maybe Text
@@ -106,6 +107,9 @@ numericColumns schema colConfig rootSelection =
             []
               | all (isLeaf . snd) typed -> fst <$> listToMaybe typed
               | [_] <- gatherNames children -> leafTypeOf [] children
+              -- A row holding only the one name every row has unwraps to it;
+              -- one holding a conditional field too prints nothing either way.
+              | [always] <- gatherNames (unconditionalChildren typed) -> leafTypeOf [] (named always children)
               | otherwise -> Nothing
 
     -- The fields these selections select, each with the type it is selected on.
@@ -114,6 +118,16 @@ numericColumns schema colConfig rootSelection =
       [ child
       | (ownType, Selection {selectionContent = SelectionSet selections}) <- typed,
         child <- concatMap (throughFragments ownType) (toList selections)
+      ]
+
+    -- The fields every object of these selections has: those not inside a
+    -- fragment on another type.
+    unconditionalChildren :: [(Text, Selection RAW)] -> [(Text, Selection RAW)]
+    unconditionalChildren typed =
+      [ child
+      | (ownType, selection) <- typed,
+        child@(selectedOn, _) <- childrenOf [(ownType, selection)],
+        selectedOn == ownType
       ]
 
     throughFragments :: Text -> Selection RAW -> [(Text, Selection RAW)]

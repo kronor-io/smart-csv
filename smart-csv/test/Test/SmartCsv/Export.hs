@@ -63,6 +63,7 @@ tests =
       testCase "the cursor reads a field selected in an inline fragment, under the alias the row has" testCursorThroughFragmentAndAlias,
       testCase "an order on a field the query doesn't select is fatal before any request" testOrderOnUnselectedField,
       testCase "the cursor follows an order on a field selected in a named fragment" testOrderOnNamedFragmentField,
+      testCase "the cursor skips an alias another fragment uses for another field" testCursorSkipsAmbiguousAlias,
       testCase "a root limit other than $rowLimit is fatal before any request" testOwnLimit,
       testCase "a timeout of zero is fatal before any request" testZeroTimeout,
       testCase "an empty order_by is fatal before any request" testEmptyOrder,
@@ -970,3 +971,16 @@ testFragmentColumn selection fragments = do
   runExport host' (omitting ["id", "label"])
     >>= (@?= Left (Fatal "The column config omits every field the query selects, so the file would have no columns"))
   readIORef everythingOmitted.requests >>= (@?= 0) . length
+
+-- | On a Refund, @k@ is its sequence (90), not its id (2).
+testCursorSkipsAmbiguousAlias :: IO ()
+testCursorSkipsAmbiguousAlias = do
+  let queryText = Text.replace "{ id note }" "{ ...PaymentKey ... on Refund { k: sequence } id }" paymentsQuery <> " fragment PaymentKey on Payment { k: id }"
+      pageOf rows = Right (Aeson.encode (Aeson.object ["data" .= Aeson.object ["payments" .= [Aeson.object ["k" .= k, "id" .= paymentId] | (k, paymentId) <- rows]]]))
+  (fake, host) <- newFakeHost (responses [pageOf [(1 :: Int, 1 :: Int), (90, 2)]]) limitsFor
+  outcome <- runExport host (requestFor queryText Csv)
+  either (assertFailure . show) (const (pure ())) outcome
+  bodies <- readIORef fake.requests
+  case bodies of
+    _ : secondBody : _ -> variable "paginationCondition" secondBody @?= Just (Aeson.object ["id" .= Aeson.object ["_gt" .= ("2" :: Text)]])
+    _ -> assertFailure ("expected a second request, got " <> show (length bodies))

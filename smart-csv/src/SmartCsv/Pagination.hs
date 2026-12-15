@@ -133,22 +133,35 @@ paginationFieldPath fieldName =
 -- named fragment's fields are reached only once
 -- 'SmartCsv.Flatten.inlineNamedFragments' has put them in the selection, as
 -- 'SmartCsv.Export.runExport' does.
+--
+-- A name selected for two different fields at one level, such as @k: id@ on one
+-- type and @k: sequence@ on another, is no path: on some rows it holds the
+-- other field's value.
 findResponsePaths :: NonEmpty Text -> Selection RAW -> [NonEmpty Text]
 findResponsePaths targetPath = \case
   sel@Selection {} -> case sel.selectionContent of
-    SelectionSet children -> concatMap matches (toList children)
+    SelectionSet children ->
+      let fields = concatMap fieldsOf (toList children)
+          fieldsByName :: Map Text [Text]
+          fieldsByName = Map.fromListWith (<>) [(selectionOutputName field, [unpackName field.selectionName]) | field <- fields]
+          unambiguous field = maybe True ((<= 1) . length . nubOrd) (Map.lookup (selectionOutputName field) fieldsByName)
+       in concatMap matches (filter unambiguous fields)
     _ -> []
   _ -> []
   where
-    matches = \case
-      child@Selection {}
-        | unpackName child.selectionName == NonEmpty.head targetPath ->
-            case NonEmpty.nonEmpty (NonEmpty.tail targetPath) of
-              Nothing -> [selectionOutputName child :| []]
-              Just remainingPath -> (selectionOutputName child NonEmpty.<|) <$> findResponsePaths remainingPath child
-        | otherwise -> []
-      InlineFragment Fragment {fragmentSelection} -> concatMap matches (toList fragmentSelection)
+    fieldsOf :: Selection RAW -> [Selection RAW]
+    fieldsOf = \case
+      field@Selection {} -> [field]
+      InlineFragment Fragment {fragmentSelection} -> concatMap fieldsOf (toList fragmentSelection)
       Spread {} -> []
+
+    matches :: Selection RAW -> [NonEmpty Text]
+    matches child
+      | unpackName child.selectionName == NonEmpty.head targetPath =
+          case NonEmpty.nonEmpty (NonEmpty.tail targetPath) of
+            Nothing -> [selectionOutputName child :| []]
+            Just remainingPath -> (selectionOutputName child NonEmpty.<|) <$> findResponsePaths remainingPath child
+      | otherwise = []
 
 lookupResponsePath :: NonEmpty Text -> Aeson.Value -> Maybe Aeson.Value
 lookupResponsePath (fieldName :| []) (Aeson.Object obj) = Aeson.KeyMap.lookup (Aeson.Key.fromText fieldName) obj

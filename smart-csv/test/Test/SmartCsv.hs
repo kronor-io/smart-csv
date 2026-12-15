@@ -8,7 +8,7 @@ import Data.Map.Strict qualified as Map
 import Data.Morpheus.Core (parseRequest)
 import Data.Morpheus.Internal.Ext (Result (..))
 import Data.Morpheus.Types.IO (GQLRequest (..))
-import Data.Morpheus.Types.Internal.AST (ExecutableDocument (..), Operation (..), RAW, Selection)
+import Data.Morpheus.Types.Internal.AST (ExecutableDocument (..), Fragment (..), Operation (..), RAW, Selection (..), SelectionContent (..))
 import RIO.Text qualified as Text
 import Data.Vector qualified as Vector
 import SmartCsv.ColumnConfig (ColumnConfig, ColumnKey (..), ColumnSettings (..), defaultColumnSettings, parseColumnConfig)
@@ -45,6 +45,8 @@ tests =
       testCase "gatherSelectionNames returns direct selected fields" testGatherSelectionNames,
       testCase "gatherSelectionNames includes inline fragments' fields, each name once" testGatherSelectionNamesInlineFragments,
       testCase "inlineNamedFragments puts named fragments' fields in the selection, and stops at a cycle" testInlineNamedFragments,
+      testCase "inlineNamedFragments expands a shared fragment once per object, not once per path" testInlineSharedFragments,
+      testCase "extractCursorValue skips a name selected for two different fields" testExtractCursorAmbiguousAlias,
       testCase "extractCursorValue reads an aliased pagination field" testExtractCursorWithAlias,
       testCase "extractCursorValue captures composite order cursor values" testExtractCursorCompositeOrder,
       testCase "extractCursorValue captures nested cursor values from raw rows" testExtractCursorValueNested,
@@ -129,6 +131,7 @@ tests =
       testCase "numericColumns follows a data path through every selection of a name, in either order" testNumericColumnsMergedSelections,
       testCase "numericColumns looks a field up on its inline fragment's type" testNumericColumnsTypeCondition,
       testCase "numericColumns follows a data path into a nested inline fragment" testNumericColumnsNestedFragment,
+      testCase "numericColumns descends into the one field every row has, beside a conditional one" testNumericColumnsConditionalChild,
       testCase "numericColumns checks each entry of columns on its own" testNumericColumnsEntries,
       testCase "markNumericColumns flags one entry of columns" testMarkNumericColumnsEntry,
       testCase "markNumericColumns flags several entries of one field" testMarkNumericColumnsEntries,
@@ -187,6 +190,40 @@ testInlineNamedFragments :: IO ()
 testInlineNamedFragments = do
   root <- parseInlinedRootSelection "query { payments { id ...Amounts } } fragment Amounts on payments { amount ...Rest } fragment Rest on payments { currency ...Amounts }"
   gatherSelectionNames root @?= ["id", "amount", "currency"]
+
+-- | A layered graph of fragments, each spreading both of the next layer's: 2^16
+-- paths to the last layer, which all land in the same object.
+testInlineSharedFragments :: IO ()
+testInlineSharedFragments = do
+  let depth = 16 :: Int
+      layer i = "fragment A" <> tshow i <> " on payments { ...A" <> tshow (i + 1) <> " ...B" <> tshow (i + 1) <> " } fragment B" <> tshow i <> " on payments { ...A" <> tshow (i + 1) <> " ...B" <> tshow (i + 1) <> " }"
+      lastLayer = "fragment A" <> tshow depth <> " on payments { amount } fragment B" <> tshow depth <> " on payments { amount }"
+  root <- parseInlinedRootSelection (Text.unwords (["query { payments { id ...A1 } }"] <> (layer <$> [1 .. depth - 1]) <> [lastLayer]))
+  gatherSelectionNames root @?= ["id", "amount"]
+  -- Each fragment the root reaches once: all but B1.
+  inlineFragmentCount root @?= 2 * depth - 1
+  where
+    inlineFragmentCount :: Selection RAW -> Int
+    inlineFragmentCount = \case
+      Selection {selectionContent = SelectionSet selections} -> sum (inlineFragmentCount <$> toList selections)
+      Selection {} -> 0
+      InlineFragment Fragment {fragmentSelection} -> 1 + sum (inlineFragmentCount <$> toList fragmentSelection)
+      Spread {} -> 0
+
+-- | On a Refund, @k@ is its sequence, not its id: the cursor reads @id@.
+testExtractCursorAmbiguousAlias :: IO ()
+testExtractCursorAmbiguousAlias = do
+  let byId = PaginationField "id" PaginationAsc :| []
+      refund = Aeson.object [("k", Aeson.Number 90), ("id", Aeson.Number 2)]
+  for_
+    [ "query { payments { ...PaymentKey ... on Refund { k: sequence } id } } fragment PaymentKey on Payment { k: id }",
+      "query { payments { ... on Payment { k: id } ... on Refund { k: sequence } id } }"
+    ]
+    \queryText -> do
+      root <- parseInlinedRootSelection queryText
+      extractCursorValue root byId refund @?= Right (PaginationCursor (Map.fromList [("id", "2")]))
+  unambiguous <- parseInlinedRootSelection "query { payments { ...PaymentKey } } fragment PaymentKey on Payment { k: id }"
+  extractCursorValue unambiguous byId (Aeson.object [("k", Aeson.Number 5)]) @?= Right (PaginationCursor (Map.fromList [("id", "5")]))
 
 testExtractCursorWithAlias :: IO ()
 testExtractCursorWithAlias = do
@@ -1594,6 +1631,7 @@ fragmentSchema =
           [ ("query_root", Map.fromList [("orders", "orders"), ("payments", "PaymentLike")]),
             ("orders", Map.fromList [("id", "Int"), ("customer", "Customer")]),
             ("Customer", Map.fromList [("name", "String"), ("balance", "numeric")]),
+            ("BusinessCustomer", Map.fromList [("name", "String"), ("balance", "numeric"), ("label", "String")]),
             ("PaymentLike", Map.fromList [("id", "Int")]),
             ("Payment", Map.fromList [("id", "Int"), ("amount", "numeric")])
           ]
@@ -1637,6 +1675,17 @@ testNumericColumnsNestedFragment = do
     \queryText -> do
       assertNumericColumn queryText balance "customer" row
       assertNumericColumn queryText mempty "customer" row
+
+-- | A customer row holds only @balance@ and unwraps to it; a business
+-- customer's holds @label@ too, and prints nothing.
+testNumericColumnsConditionalChild :: IO ()
+testNumericColumnsConditionalChild = do
+  let customer fields = Aeson.object [("customer", Aeson.object fields)]
+      queryText = "query { orders { customer { balance ... on BusinessCustomer { label } } } }"
+  assertNumericColumn queryText mempty "customer" (customer [("balance", Aeson.String "12.50")])
+  root <- parseRootSelection queryText
+  let marked = markNumericColumns (numericColumns fragmentSchema mempty root) mempty
+  Map.lookup "customer" (csvifyByHeader marked "orders" (customer [("balance", Aeson.String "12.50"), ("label", Aeson.String "Acme")])) @?= Nothing
 
 testMarkNumericColumns :: IO ()
 testMarkNumericColumns = do
