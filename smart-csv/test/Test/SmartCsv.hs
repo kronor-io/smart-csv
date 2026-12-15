@@ -1401,6 +1401,11 @@ testCheckColumnConfig = do
   checkColumnConfig (Map.fromList [("id", omitted)]) root @?= Right ()
   checkColumnConfig (Map.fromList [("id", omitted), ("note", omitted)]) root
     @?= Left "The column config omits every field the query selects, so the file would have no columns"
+  -- A root without a selection of its own is its one column.
+  leafRoot <- parseRootSelection "query { label: report }"
+  checkColumnConfig mempty leafRoot @?= Right ()
+  checkColumnConfig (Map.fromList [("label", omitted)]) leafRoot
+    @?= Left "The column config omits every field the query selects, so the file would have no columns"
 
 -- | Fields in fragments print no column, so omitting the others could leave a
 -- file without the columns it was meant to have.  Fragments below the root, or

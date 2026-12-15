@@ -70,7 +70,7 @@ checkColumnConfig :: ColumnConfig -> Selection RAW -> Either Text ()
 checkColumnConfig colConfig rootSelection = do
   unless (null fragments || null omittedHere)
     $ Left ("The column config omits " <> Text.intercalate ", " omittedHere <> ", but the query's root selects fragments, whose fields print no column: omit works only on a query without fragments at its root")
-  when (any omits topLevel && null (inferColumns colConfig rootSelection))
+  when (any omits (gatherSelectionNames rootSelection) && null (inferColumns colConfig rootSelection))
     $ Left "The column config omits every field the query selects, so the file would have no columns"
   where
     rootChildren = case rootSelection of
@@ -78,10 +78,11 @@ checkColumnConfig colConfig rootSelection = do
       _ -> []
     topLevel = [selectionOutputName field | field@Selection {} <- rootChildren]
     fragments = filter (not . isField) rootChildren
-    omittedKeys = [columnId | (columnId, ColumnSettings {omit = True}) <- Map.toList colConfig]
-    omits columnId = columnId `elem` omittedKeys
+    omits columnId = case Map.lookup columnId colConfig of
+      Just ColumnSettings {omit = True} -> True
+      _ -> False
     omittedHere
-      | any hasSpread fragments = omittedKeys
+      | any hasSpread fragments = [columnId | (columnId, ColumnSettings {omit = True}) <- Map.toList colConfig]
       | otherwise = filter omits (nubOrd (topLevel <> concatMap inlineNames fragments))
 
     isField = \case
