@@ -37,7 +37,6 @@ import SmartCsv.CsvFormat (defaultCsvFormat)
 import SmartCsv.ErrorHandling qualified as SmartCsvErrorHandling
 import SmartCsv.ExportFormat (ExportFormat (..))
 import SmartCsv.ExportFormat qualified as ExportFormat
-import SmartCsv.Flatten qualified as SmartCsvFlatten
 import SmartCsv.Notification qualified as SmartCsvNotification
 import SmartCsv.Pagination qualified as SmartCsv
 import SmartCsv.Query (EncodedResponsePage (..), GenericQuery (..))
@@ -125,7 +124,7 @@ generateCSV payload = do
           maybe
             (Job.giveupS logSource "SelectionSet is empty, could not infer root query")
             pure
-            (SmartCsvFlatten.inlineNamedFragments executableDocument.fragments <$> headMaybe (toList executableDocument.operation.operationSelection))
+            (headMaybe (toList executableDocument.operation.operationSelection))
         let inferredRoot = unpackName inferredRootField.selectionName
             fileName = inferredRoot <> "." <> ExportFormat.exportFormatExtension exportFormat
             s3Path = [iii|smartPaymentCsv/#{shardId payload}/#{csvId payload}/|] :: Text
@@ -134,7 +133,7 @@ generateCSV payload = do
             fileColumns = SmartCsv.inferColumns resolvedColumnConfig inferredRootField
             fileHeaders = Vector.fromList ((.header) <$> fileColumns)
             fileColumnKeys = Vector.fromList ((.key) <$> fileColumns)
-        either (Job.giveupS logSource . display) pure (SmartCsv.checkHasColumns fileColumns)
+        either (Job.giveupS logSource . display) pure (SmartCsv.checkColumnConfig resolvedColumnConfig inferredRootField)
         authToken <- genTokenFromClaims tokenClaims
         httpManager <- liftIO $ Http.newManager Http.Tls.tlsManagerSettings
         columnConfig <-

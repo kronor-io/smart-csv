@@ -52,8 +52,9 @@ separately; see [docs/releases.md](../docs/releases.md).
   with its own `header`, `dataPath` and `decimalPlaces` (#17).
 - `omit` in a column config: the field stays selected, so the export can page on
   it, but prints no column (#30). An entry with `omit` and another setting does
-  not parse. `checkHasColumns` refuses a file without columns, which `runExport`
-  and the runner do before the first page.
+  not parse. `checkColumnConfig`, which `runExport` and the runner call before
+  the first page, refuses a file without columns, and `omit` on a query whose
+  root selects fragments: their fields print no column (#32).
 - `ColumnKey`, `OutputColumn`, `outputColumns`, `defaultColumnSettings` and
   `inferColumns` (#17).
 - `excelMaxColumns` and `checkColumnCount`, to refuse an Excel export with more
@@ -100,27 +101,6 @@ separately; see [docs/releases.md](../docs/releases.md).
   returned `CursorColumnMissing` for the first, and read only the first
   selection for the second. `findResponsePaths` and `paginationFieldPath` are
   exported.
-- A field selected in a fragment of the root, inline or named, prints a column
-  (#31). `gatherSelectionNames`, and so `inferColumns`, skipped such fields, so
-  their values were fetched but never written. A name selected more than once,
-  in a fragment or not, is still one column, where it first appears. Files of a
-  query that selects fields in fragments gain their columns.
-- `inlineNamedFragments` puts each named fragment's selection where it is
-  spread, as an inline fragment (#31). `runExport` and the runner apply it to
-  the root, so an order on a field selected only in a named fragment is
-  followed instead of refused. Each fragment is expanded once per object,
-  however many paths lead to it.
-- `findResponsePaths`, and so `extractCursorValue`, skips a response name
-  selected for two different fields at one level (#31), such as `k: id` on one
-  type and `k: sequence` on another: on some rows it holds the other field. It
-  read the first such path a row had a value for, so the cursor could take the
-  wrong field's value.
-- `numericColumns` follows a column's data path through every selection of a
-  name, as the response merges them, through inline fragments at any depth,
-  and looks each field up on its fragment's type condition (#31). It looked at
-  one selection per name and skipped fragments, so such a column's numbers sent
-  as strings were printed as text. With no data path, it descends into the one
-  field every row has when a fragment on another type adds others.
 
 ## 0.1.0.0
 

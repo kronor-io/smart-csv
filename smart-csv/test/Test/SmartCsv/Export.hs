@@ -62,8 +62,6 @@ tests =
       testCase "an order entry whose variable is left out, with no default, is dropped" testOmittedVariableInOrderObject,
       testCase "the cursor reads a field selected in an inline fragment, under the alias the row has" testCursorThroughFragmentAndAlias,
       testCase "an order on a field the query doesn't select is fatal before any request" testOrderOnUnselectedField,
-      testCase "the cursor follows an order on a field selected in a named fragment" testOrderOnNamedFragmentField,
-      testCase "the cursor skips an alias another fragment uses for another field" testCursorSkipsAmbiguousAlias,
       testCase "a root limit other than $rowLimit is fatal before any request" testOwnLimit,
       testCase "a timeout of zero is fatal before any request" testZeroTimeout,
       testCase "an empty order_by is fatal before any request" testEmptyOrder,
@@ -80,8 +78,7 @@ tests =
       testCase "an omitted tie-breaker pages a CSV file past tied rows without printing it" (testOmittedTieBreaker Csv),
       testCase "an omitted tie-breaker pages an Excel file past tied rows without printing it" (testOmittedTieBreaker Xlsx),
       testCase "a config omitting every selected field is fatal before any request" testEverythingOmitted,
-      testCase "a field of an inline fragment prints a column, and omitting the rest leaves it the file's one" (testFragmentColumn "{ id ... on payments { label: note } }" ""),
-      testCase "a field of a named fragment prints a column, and omitting the rest leaves it the file's one" (testFragmentColumn "{ id ...Label }" " fragment Label on payments { label: note }")
+      testCase "omitting a field of a query whose root selects fragments is fatal before any request" testOmitWithFragments
     ]
 
 -- | What the fake host saw.  Parts are uploaded from several threads, so
@@ -578,27 +575,8 @@ testCursorThroughFragmentAndAlias = do
 testOrderOnUnselectedField :: IO ()
 testOrderOnUnselectedField =
   fatalBeforeAnyRequest
-    (inlineOrder "order_by: [{id: asc}, {note: asc}]" & Text.replace "{ id note }" "{ id }")
-    "The query's root field is ordered by note, which it doesn't select: each page starts after the last row's value of it"
-
-testOrderOnNamedFragmentField :: IO ()
-testOrderOnNamedFragmentField =
-  secondPageCondition (requestOrderedBy Nothing (inlineOrder "order_by: [{id: asc}, {note: asc}]" & Text.replace "{ id note }" "{ id ...Note }" & (<> " fragment Note on payments { note }")) Csv)
-    >>= ( @?=
-            Just
-              ( Aeson.object
-                  [ "_or"
-                      .= [ Aeson.object ["id" .= Aeson.object ["_gt" .= ("2" :: Text)]],
-                           Aeson.object
-                             [ "_and"
-                                 .= [ Aeson.object ["id" .= Aeson.object ["_eq" .= ("2" :: Text)]],
-                                      Aeson.object ["note" .= Aeson.object ["_gt" .= ("b, with a comma" :: Text)]]
-                                    ]
-                             ]
-                         ]
-                  ]
-              )
-        )
+    (inlineOrder "order_by: [{id: asc}, {note: asc}]" & Text.replace "{ id note }" "{ id ...Note } fragment Note on payments { note }")
+    "The query's root field is ordered by note, which it doesn't select (outside a named fragment): each page starts after the last row's value of it"
 
 testOrderByRequired :: IO ()
 testOrderByRequired =
@@ -948,39 +926,10 @@ testEverythingOmitted = do
   outcome @?= Left (Fatal "The column config omits every field the query selects, so the file would have no columns")
   readIORef fake.requests >>= (@?= 0) . length
 
--- | @id@ outside the fragment, omitted; @label@ only inside it.  The selection
--- takes the place of @{ id note }@, and the fragments follow the query.
-testFragmentColumn :: Text -> Text -> IO ()
-testFragmentColumn selection fragments = do
-  let queryText = Text.replace "{ id note }" selection paymentsQuery <> fragments
-      row :: (Int, Text) -> Aeson.Value
-      row (paymentId, label) = Aeson.object ["id" .= paymentId, "label" .= label]
-      pageOf rows = Right (Aeson.encode (Aeson.object ["data" .= Aeson.object ["payments" .= (row <$> rows)]]))
-      omitted = defaultColumnSettings {omit = True}
-      omitting fields = (requestFor queryText Csv) {columnConfig = Map.fromList ((,omitted) <$> fields)}
-  (fake, host) <- newFakeHost (responses [pageOf [(1, "a"), (2, "b")], pageOf [(3, "c")]]) limitsFor
-  outcome <- runExport host (omitting ["id"])
-  either (assertFailure . show) (const (pure ())) outcome
-  bodies <- readIORef fake.requests
-  case bodies of
-    _ : secondBody : _ -> variable "paginationCondition" secondBody @?= Just (Aeson.object ["id" .= Aeson.object ["_gt" .= ("2" :: Text)]])
-    _ -> assertFailure ("expected a second request, got " <> show (length bodies))
-  objects <- readIORef fake.objects
-  Map.lookup "exports/payments.csv" objects @?= Just "label\r\na\r\nb\r\nc\r\n"
-  (everythingOmitted, host') <- newFakeHost (responses [pageOf [(1, "a")]]) limitsFor
-  runExport host' (omitting ["id", "label"])
-    >>= (@?= Left (Fatal "The column config omits every field the query selects, so the file would have no columns"))
-  readIORef everythingOmitted.requests >>= (@?= 0) . length
-
--- | On a Refund, @k@ is its sequence (90), not its id (2).
-testCursorSkipsAmbiguousAlias :: IO ()
-testCursorSkipsAmbiguousAlias = do
-  let queryText = Text.replace "{ id note }" "{ ...PaymentKey ... on Refund { k: sequence } id }" paymentsQuery <> " fragment PaymentKey on Payment { k: id }"
-      pageOf rows = Right (Aeson.encode (Aeson.object ["data" .= Aeson.object ["payments" .= [Aeson.object ["k" .= k, "id" .= paymentId] | (k, paymentId) <- rows]]]))
-  (fake, host) <- newFakeHost (responses [pageOf [(1 :: Int, 1 :: Int), (90, 2)]]) limitsFor
-  outcome <- runExport host (requestFor queryText Csv)
-  either (assertFailure . show) (const (pure ())) outcome
-  bodies <- readIORef fake.requests
-  case bodies of
-    _ : secondBody : _ -> variable "paginationCondition" secondBody @?= Just (Aeson.object ["id" .= Aeson.object ["_gt" .= ("2" :: Text)]])
-    _ -> assertFailure ("expected a second request, got " <> show (length bodies))
+testOmitWithFragments :: IO ()
+testOmitWithFragments =
+  for_ [Text.replace "{ id note }" "{ id ... on payments { label: note } }" paymentsQuery, Text.replace "{ id note }" "{ id ...Label }" paymentsQuery <> " fragment Label on payments { label: note }"] \queryText -> do
+    (fake, host) <- newFakeHost (responses threePages) limitsFor
+    outcome <- runExport host (requestFor queryText Csv) {columnConfig = Map.fromList [("id", defaultColumnSettings {omit = True})]}
+    outcome @?= Left (Fatal "The column config omits id, but the query's root selects fragments, whose fields print no column: omit works only on a query without fragments at its root")
+    readIORef fake.requests >>= (@?= 0) . length

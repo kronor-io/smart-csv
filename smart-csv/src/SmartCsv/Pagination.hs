@@ -7,7 +7,7 @@ module SmartCsv.Pagination
     extractCursorValue,
     findResponsePaths,
     paginationFieldPath,
-    checkHasColumns,
+    checkColumnConfig,
     inferColumns,
     inferHeaders,
     parseOrderByFields,
@@ -25,7 +25,7 @@ import Data.Morpheus.Types.Internal.AST (Fragment (..), RAW, Selection (..), Sel
 import Data.Scientific (FPFormat (Fixed), floatingOrInteger, formatScientific)
 import RIO
 import RIO.Text qualified as Text
-import SmartCsv.ColumnConfig (ColumnConfig, OutputColumn (..), outputColumns)
+import SmartCsv.ColumnConfig (ColumnConfig, ColumnSettings (..), OutputColumn (..), outputColumns)
 import SmartCsv.Flatten (gatherSelectionNames, selectionOutputName)
 
 data CursorError
@@ -56,12 +56,25 @@ inferColumns colConfig rootSelection =
     column <- outputColumns colConfig columnId
   ]
 
--- | Refuse a file without columns, which a config omitting every selected field
--- would make: it has nothing to print.
-checkHasColumns :: [OutputColumn] -> Either Text ()
-checkHasColumns = \case
-  [] -> Left "The column config omits every field the query selects, so the file would have no columns"
-  _ -> Right ()
+-- | Refuse a config that omits a selected field when the root selects
+-- fragments, inline or named: their fields print no column, so leaving out the
+-- others could leave a file without the columns it was meant to have, or none.
+-- Then refuse a file without columns, which a config omitting every selected
+-- field would make: it has nothing to print.
+checkColumnConfig :: ColumnConfig -> Selection RAW -> Either Text ()
+checkColumnConfig colConfig rootSelection = do
+  let omitted = [columnId | columnId <- gatherSelectionNames rootSelection, Just ColumnSettings {omit = True} <- [Map.lookup columnId colConfig]]
+  unless (null omitted || not selectsFragments)
+    $ Left ("The column config omits " <> Text.intercalate ", " omitted <> ", but the query's root selects fragments, whose fields print no column: omit works only on a query without fragments at its root")
+  when (null (inferColumns colConfig rootSelection))
+    $ Left "The column config omits every field the query selects, so the file would have no columns"
+  where
+    selectsFragments = case rootSelection of
+      Selection {selectionContent = SelectionSet selections} -> any isFragment (toList selections)
+      _ -> False
+    isFragment = \case
+      Selection {} -> False
+      _ -> True
 
 -- | The headers of 'inferColumns'.  Two columns can share a header.
 inferHeaders :: ColumnConfig -> Selection RAW -> [Text]
@@ -130,38 +143,24 @@ paginationFieldPath fieldName =
 -- | Every path in the response where a field's value can be, in selection
 -- order: a field can be selected more than once, under different aliases, and
 -- inside inline fragments, whose fields come back alongside the others.  A
--- named fragment's fields are reached only once
--- 'SmartCsv.Flatten.inlineNamedFragments' has put them in the selection, as
--- 'SmartCsv.Export.runExport' does.
---
--- A name selected for two different fields at one level, such as @k: id@ on one
--- type and @k: sequence@ on another, is no path: on some rows it holds the
--- other field's value.
+-- named fragment's fields aren't reached: it is defined elsewhere in the
+-- document.
 findResponsePaths :: NonEmpty Text -> Selection RAW -> [NonEmpty Text]
 findResponsePaths targetPath = \case
   sel@Selection {} -> case sel.selectionContent of
-    SelectionSet children ->
-      let fields = concatMap fieldsOf (toList children)
-          fieldsByName :: Map Text [Text]
-          fieldsByName = Map.fromListWith (<>) [(selectionOutputName field, [unpackName field.selectionName]) | field <- fields]
-          unambiguous field = maybe True ((<= 1) . length . nubOrd) (Map.lookup (selectionOutputName field) fieldsByName)
-       in concatMap matches (filter unambiguous fields)
+    SelectionSet children -> concatMap matches (toList children)
     _ -> []
   _ -> []
   where
-    fieldsOf :: Selection RAW -> [Selection RAW]
-    fieldsOf = \case
-      field@Selection {} -> [field]
-      InlineFragment Fragment {fragmentSelection} -> concatMap fieldsOf (toList fragmentSelection)
+    matches = \case
+      child@Selection {}
+        | unpackName child.selectionName == NonEmpty.head targetPath ->
+            case NonEmpty.nonEmpty (NonEmpty.tail targetPath) of
+              Nothing -> [selectionOutputName child :| []]
+              Just remainingPath -> (selectionOutputName child NonEmpty.<|) <$> findResponsePaths remainingPath child
+        | otherwise -> []
+      InlineFragment Fragment {fragmentSelection} -> concatMap matches (toList fragmentSelection)
       Spread {} -> []
-
-    matches :: Selection RAW -> [NonEmpty Text]
-    matches child
-      | unpackName child.selectionName == NonEmpty.head targetPath =
-          case NonEmpty.nonEmpty (NonEmpty.tail targetPath) of
-            Nothing -> [selectionOutputName child :| []]
-            Just remainingPath -> (selectionOutputName child NonEmpty.<|) <$> findResponsePaths remainingPath child
-      | otherwise = []
 
 lookupResponsePath :: NonEmpty Text -> Aeson.Value -> Maybe Aeson.Value
 lookupResponsePath (fieldName :| []) (Aeson.Object obj) = Aeson.KeyMap.lookup (Aeson.Key.fromText fieldName) obj

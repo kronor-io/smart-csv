@@ -132,6 +132,11 @@ it:
   prints as if it had no config, rather than one setting silently winning.
 - A config that omits every selected field is refused before the export starts:
   the file would have no columns.
+- A config that omits a selected field is refused when the query's root selects
+  fragments, inline (`... on payments { … }`) or named (`...Fields`): fields
+  selected in fragments print no column yet, so leaving out the others could
+  leave a file without the columns it was meant to have, or none. Fragments
+  below the root (inside a field's own selection) are fine.
 
 ## Inline Config
 
